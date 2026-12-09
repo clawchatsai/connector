@@ -350,3 +350,42 @@ test('dock conversations (surface plugin-dock) are hidden, as in the Control UI'
   assert.equal(rowVerdict({ ...chat, createdSurface: 'plugin-dock' }), true);
   assert.equal(rowVerdict({ key: CHAT, isDock: true }), true, 'decided even on a partial event');
 });
+
+test('agents.list: a large inline avatar is lifted to avatarRef and served by ref; small ones stay inline', () => {
+  const { l } = lens();
+  const big = 'data:image/jpeg;base64,' + 'A'.repeat(20_000);
+  const small = 'data:image/webp;base64,' + 'B'.repeat(1000);
+  l.outbound(JSON.stringify({ type: 'req', id: 'a1', method: 'agents.list', params: {} }));
+  assert.ok(l.ownsResponse('a1'));
+  const res = l.response({ type: 'res', id: 'a1', ok: true, payload: { defaultId: 'main', agents: [
+    { id: 'main', identity: { name: 'Homia', avatar: 'media/a.jpg', avatarUrl: big } },
+    { id: 'b', identity: { avatarUrl: small } },
+    { id: 'c', identity: { emoji: '🦞' } },
+    { id: 'd' },
+  ] } });
+  const [main, b, c, d] = res.payload.agents;
+  assert.equal(res.payload.defaultId, 'main');
+  assert.equal(main.identity.avatarUrl, undefined);
+  assert.equal(main.identity.avatar, 'media/a.jpg'); // the path stays: only the data URL is lifted
+  assert.match(main.identity.avatarRef, /^[0-9a-f]{16}$/);
+  assert.equal(l.avatar(main.identity.avatarRef), big);
+  assert.equal(b.identity.avatarUrl, small);
+  assert.equal(b.identity.avatarRef, undefined);
+  assert.deepEqual(c, { id: 'c', identity: { emoji: '🦞' } });
+  assert.deepEqual(d, { id: 'd' });
+  assert.equal(l.avatar('nope'), null);
+});
+
+test('agents.list: the same avatar keeps its ref; only the newest avatars are kept', () => {
+  const { l } = lens();
+  const list = (id, url) => {
+    l.outbound(JSON.stringify({ type: 'req', id, method: 'agents.list', params: {} }));
+    return l.response({ type: 'res', id, ok: true, payload: { agents: [{ id: 'main', identity: { avatarUrl: url } }] } }).payload.agents[0].identity.avatarRef;
+  };
+  const url = n => 'data:image/png;base64,' + String(n).padStart(20_000, 'x');
+  const first = list('q0', url(0));
+  assert.equal(list('q1', url(0)), first);
+  for (let i = 1; i <= 40; i++) list(`r${i}`, url(i));
+  assert.equal(l.avatar(first), null);
+  assert.ok(l.avatar(list('r41', url(40))));
+});

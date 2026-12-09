@@ -307,6 +307,21 @@ test('auth-session and auth-full (old frontend): refused with a reload message, 
   }
 });
 
+test('auth-ok carries the extras the connector adds (the gateway method list); a failing extras hook never blocks the login', async () => {
+  const { cfg } = makeConfig();
+  writeConfig(CONFIG, cfg);
+  const browser = makeBrowser('Firefox on Linux');
+  const h = hooks();
+  h.authOkExtras = () => ({ gatewayMethods: ['chat.send', 'agents.list'], type: 'not-this' });
+  const reply = await pair(open(h), browser, cfg);
+  assert.deepEqual(reply, { type: 'auth-ok', deviceId: browser.deviceId, label: 'Firefox on Linux', paired: true, gatewayMethods: ['chat.send', 'agents.list'] });
+  const h2 = hooks();
+  h2.authOkExtras = () => { throw new Error('gateway not ready'); };
+  const dc2 = open(h2);
+  const ok = await send(dc2, deviceLogin(browser, dc2.binding));
+  assert.deepEqual(ok, { type: 'auth-ok', deviceId: browser.deviceId, label: 'Firefox on Linux', paired: false });
+});
+
 // ── 4. Pairing ───────────────────────────────────────────────────────────────
 
 test('pairing with a TOTP code stores the device; the next channel logs in without any code', async () => {

@@ -71,6 +71,8 @@ export interface BrowserChannelHooks {
   addDevice: (device: PairedDevice, totpSecret: string) => 'ok' | 'full' | 'gone' | 'stale';
   /** A paired device logged in (updates its lastSeen; failures are not the login's problem). */
   touchDevice: (deviceId: string) => void;
+  /** Fields added to `auth-ok` (the gateway's method list, so the browser needn't probe for each method). */
+  authOkExtras?: () => Record<string, unknown>;
   /** The channel logged in. `paired`: this login added the device. */
   onAuthenticated: (info: { deviceId: string; label: string; paired: boolean }) => void;
   /** A message on a logged-in channel. Errors (thrown or rejected) are logged, never propagated. */
@@ -392,7 +394,9 @@ function succeed(ch: ChannelState, device: PairedDevice, paired: boolean, hooks:
   if (ch.timer) clearTimeout(ch.timer);
   ch.status = 'authenticated';
   ch.device = { deviceId: device.deviceId, pubkey: device.pubkey };
-  ch.dc.send(JSON.stringify({ type: 'auth-ok', deviceId: device.deviceId, label: device.label, paired }));
+  let extras: Record<string, unknown> = {};
+  try { extras = hooks.authOkExtras?.() ?? {}; } catch { /* the login doesn't depend on them */ }
+  ch.dc.send(JSON.stringify({ ...extras, type: 'auth-ok', deviceId: device.deviceId, label: device.label, paired }));
   hooks.onAuthenticated({ deviceId: device.deviceId, label: device.label, paired });
 }
 
