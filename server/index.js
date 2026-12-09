@@ -306,7 +306,7 @@ export function createApp(config = {}) {
         return chatLinks.setBase(base) ? send(res, 200, { ok: true }) : sendError(res, 400, 'base must be an https app address ending in /');
       }
       if (method === 'POST' && urlPath === '/api/transcribe') return await handleTranscribe(req, res, { openaiApiKey });
-      if (method === 'GET' && urlPath === '/api/health') return send(res, 200, { ok: true, workspace: getWorkspaces().active, uptime: process.uptime(), progressCardReminder: config.progressCardReminder?.(), projectInstructions: config.projectInstructions?.() });
+      if (method === 'GET' && urlPath === '/api/health') return send(res, 200, { ok: true, now: Date.now(), workspace: getWorkspaces().active, uptime: process.uptime(), progressCardReminder: config.progressCardReminder?.(), projectInstructions: config.projectInstructions?.() });
       if (method === 'GET' && urlPath === '/api/agents') return handleAgents(req, res);
       if (method === 'POST' && urlPath === '/api/title') return await handleTitle(req, res);
 
