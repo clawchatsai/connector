@@ -287,6 +287,12 @@ export function createApp(config = {}) {
       // File serving & workspace browser
       if (method === 'GET' && urlPath === '/api/file') return handleServeFile(req, res, query, workspaceDir);
       if (method === 'GET' && urlPath === '/api/gw-media') return handleGatewayMedia(req, res, query);
+      if (method === 'GET' && urlPath === '/api/agent-avatar') {
+        // An avatar agents.list carried as `identity.avatarRef` (session-lens.js _liftAvatar).
+        const dataUrl = gatewayClient.lens?.avatar(query.ref);
+        res.writeHead(dataUrl ? 200 : 404, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(dataUrl ? { dataUrl } : { error: 'Unknown avatar: list the agents again' }));
+      }
       if (method === 'GET' && urlPath === '/api/gw-board') return handleGatewayBoard(req, res, query);
       if (method === 'POST' && urlPath === '/api/talk/offer') return await handleTalkOffer(req, res);
       if (method === 'GET' && urlPath === '/api/workspace') return handleWorkspaceList(req, res, query);

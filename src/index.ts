@@ -72,6 +72,7 @@ interface AppInstance {
     browsersChanged: () => void;
     setExternalBrowserCount: (fn: () => number) => void;
     attachmentLimitsFrame: () => string | null;
+    hello?: { features?: { methods?: unknown } } | null;
   };
   setupBrowserWs: (wss: unknown) => void;
   debugLogger: {
@@ -824,6 +825,12 @@ function setupDataChannelHandler(
       const consumed = removeBackupCode(CONFIG_FILE, hash);
       if (consumed) ctx.logger.warn(`Browser ${connectionId} logged in with a backup code`);
       return consumed;
+    },
+    // The gateway's methods (hello-ok features.methods, as the Control UI reads them): the browser checks these
+    // instead of calling each optional method to see if it exists. Absent until the gateway handshake is done.
+    authOkExtras: () => {
+      const methods = app?.gatewayClient?.hello?.features?.methods;
+      return Array.isArray(methods) ? { gatewayMethods: methods } : {};
     },
     onAuthenticated: ({ deviceId, label, paired }) => {
       // Auth succeeded — add to broadcast clients and inform gateway

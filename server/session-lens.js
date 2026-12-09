@@ -10,7 +10,9 @@
 //   - filters/trims the responses to browser-issued `sessions.list|subscribe|search`;
 //   - keeps the browser from tearing down the connector's own session subscription;
 //   - applies project-style side effects of browser-issued group renames/deletes;
-//   - fills `createdAt` on listed rows from `clawchats import-dates` when the gateway has none.
+//   - fills `createdAt` on listed rows from `clawchats import-dates` when the gateway has none;
+//   - lifts large inline agent avatars out of `agents.list` replies (a workspace image path comes back as a
+//     full-size data URL, 800 KB+): the reply carries `identity.avatarRef`, the image is served once by ref.
 //
 // Visible = a root, direct, user chat: `agent:<id>:dashboard:<id>` (gateway-created) or
 // `agent:<id>:<project>:chat:<id>` (legacy ClawChats). Everything else is hidden.
@@ -27,6 +29,8 @@
 // nests them under it (Control UI session tree). Their rows carry `ccParentKey`, the parent the
 // lens resolved, so the browser never re-derives the placement rule.
 
+import { createHash } from 'node:crypto';
+
 const DASHBOARD_KEY = /^agent:[^:]+:dashboard:[^:]+$/;
 const LEGACY_CHAT_KEY = /^agent:[^:]+:[^:]+:chat:[^:]+$/;
 const UTILITY_MARK = '__clawchats_';
@@ -34,6 +38,10 @@ const MAIN_SESSION_KEY = /^agent:[^:]+:main$/;
 const SUBAGENT_KEY = /^agent:[^:]+:subagent:[^:]+$/;
 const MAX_CHILD_DEPTH = 8;
 const ONBOARDING = 'onboarding';
+// Avatars up to the Control UI avatar editor's budget (avatar-image.ts AVATAR_EDITOR_MAX_DATA_URL_CHARS) stay inline.
+export const AVATAR_INLINE_MAX = 16_000;
+const AVATAR_FIELDS = ['avatarUrl', 'avatar'];
+const MAX_AVATARS = 32;
 
 // Session row fields the browser needs. Anything else stays on the connector side.
 export const ROW_FIELDS = new Set([
@@ -170,6 +178,7 @@ export class SessionLens {
     // chat). session.message is forwarded only for these. subscriptionId -> session key.
     this.watching = new Map();
     this.onboarding = new Set(); // onboarding chats (agent main sessions) created from ClawChats
+    this.avatars = new Map(); // avatarRef -> data URL lifted out of agents.list (newest last)
     try { for (const k of this.extras?.listThreadExtraKeys?.(ONBOARDING) || []) this.onboarding.add(k); }
     catch (e) { this.log.warn?.(`[lens] onboarding chats: ${e.message}`); }
   }
@@ -369,6 +378,9 @@ export class SessionLens {
         if (params.subscriptionId) this.watching.delete(params.subscriptionId);
         else for (const [id, k] of this.watching) if (k === params.key) this.watching.delete(id);
         return frame;
+      case 'agents.list':
+        this.pending.set(id, { method });
+        return frame;
       case 'sessions.search':
       case 'sessions.groups.rename':
       case 'sessions.groups.delete':
@@ -411,6 +423,8 @@ export class SessionLens {
         catch (e) { this.log.warn?.(`[lens] style delete: ${e.message}`); }
         this._recategorize(req.params?.name, null);
         return msg;
+      case 'agents.list':
+        return Array.isArray(p.agents) ? { ...msg, payload: { ...p, agents: p.agents.map(a => this._liftAvatar(a)) } } : msg;
       case 'agents.create':
         this.addOnboardingChat(p.onboarding?.sessionKey);
         return msg;
@@ -429,6 +443,26 @@ export class SessionLens {
       default:
         return msg;
     }
+  }
+
+  /** An agents.list entry with a large inline avatar replaced by `identity.avatarRef` (the image: avatar(ref)). */
+  _liftAvatar(agent) {
+    const identity = agent?.identity;
+    if (!identity || typeof identity !== 'object') return agent;
+    const big = AVATAR_FIELDS.map(f => identity[f]).find(v => typeof v === 'string' && v.startsWith('data:image/') && v.length > AVATAR_INLINE_MAX);
+    if (!big) return agent;
+    const ref = createHash('sha256').update(big).digest('hex').slice(0, 16);
+    this.avatars.delete(ref);
+    this.avatars.set(ref, big);
+    while (this.avatars.size > MAX_AVATARS) this.avatars.delete(this.avatars.keys().next().value);
+    const lifted = { ...identity, avatarRef: ref };
+    for (const f of AVATAR_FIELDS) if (lifted[f] === big) delete lifted[f];
+    return { ...agent, identity: lifted };
+  }
+
+  /** The data URL an agents.list reply referred to as `avatarRef`, or null (connector restarted since: list again). */
+  avatar(ref) {
+    return (typeof ref === 'string' && this.avatars.get(ref)) || null;
   }
 
   _visibleRows(rows) {
