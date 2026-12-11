@@ -124,6 +124,30 @@ test('create, @all: every agent asked, silent agents stay out of the room', asyn
   assert.equal(h.team.isWorkKey(roomKey), false);
 });
 
+test('create retry: the same requestId gives the room it made (lost reply, or sent twice at once); a failed one is forgotten', async () => {
+  const h = harness(() => 'ok');
+  const creates = () => h.calls.filter(c => c.method === 'sessions.create' && !c.params.surface).length;
+  const before = creates();
+  const [a, b] = await Promise.all([
+    h.team.createRoom({ agentIds: ['dev', 'atlas'], requestId: 'r1' }),
+    h.team.createRoom({ agentIds: ['dev', 'atlas'], requestId: 'r1' }),
+  ]);
+  const c = await h.team.createRoom({ agentIds: ['dev', 'atlas'], requestId: 'r1' });
+  assert.equal(a.roomKey, b.roomKey);
+  assert.equal(c.roomKey, a.roomKey);
+  assert.equal(h.team.rooms().length, 1);
+  const roomCreates = creates() - before;
+  const d = await h.team.createRoom({ agentIds: ['dev', 'atlas'], requestId: 'r2' });
+  assert.notEqual(d.roomKey, a.roomKey, 'another request is another room');
+  assert.equal(creates() - before, roomCreates * 2);
+  await assert.rejects(h.team.createRoom({ agentIds: ['nope'], requestId: 'r3' }), /unknown agent|at least two/);
+  const e = await h.team.createRoom({ agentIds: ['dev', 'atlas'], requestId: 'r3' });
+  assert.ok(h.team.room(e.roomKey), 'the retry of a refused create runs');
+  const f = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
+  const g = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
+  assert.notEqual(f.roomKey, g.roomKey, 'no requestId (an older browser): every create is a new room');
+});
+
 test('mention gating: only the mentioned agent runs; the other catches up next time', async () => {
   const prompts = {};
   const h = harness((agent, prompt) => { (prompts[agent] ||= []).push(prompt); return `${agent} reply`; });

@@ -46,6 +46,8 @@ const FIRST_TURN_MAX = 60; // newest entries a session is given at once
 const copyVia = v => (typeof v === 'string' && /^(owner|guest:[\w:.-]{1,200})$/.test(v) ? v : null);
 const LABEL_PREFIX = /^\[([^\]\n]{1,100})\]\n\n/;
 const TURN_TIMEOUT_MS = 15 * 60_000;
+// A browser sends a room create again with the same requestId when it lost the reply; it gets the same room for this long.
+const CREATE_REQUEST_TTL_MS = 10 * 60_000;
 const HISTORY_LIMIT = 80;
 const AGENTS_TTL_MS = 60_000;
 const ALL_WORDS = new Set(['all', 'everyone']);
@@ -179,6 +181,7 @@ export class TeamCoordinator {
     this._waiters = new Map(); // runId -> { resolve, timer }
     this._chains = new Map();  // roomKey -> tail promise (one message at a time per room)
     this._rooms = new Map();   // roomKey -> { running: Map<agentId, {workKey, runId}>, queued, stopped }
+    this._createRequests = new Map(); // browser requestId -> { at, made: Promise<roomKey> } (createRoom)
     this._agents = null;       // { at, list }
     this._pushTimers = new Map(); // roomKey -> timer (live copies to the room's people)
     this._titles = new Map();  // roomKey -> the title last sent to the room's people
@@ -516,8 +519,29 @@ export class TeamCoordinator {
   /**
    * Create a team chat. With `sourceKey`, an existing chat becomes the first agent's working
    * session (it keeps its memory) and is hidden from the thread list.
+   *
+   * `requestId` (the browser's create-attempt.js): the same id again within CREATE_REQUEST_TTL_MS, after a reply the
+   * browser never got or while the first is still running, answers with the room that request made instead of a
+   * second room. A failed create forgets its id, so the retry runs. Kept in memory: a connector restart forgets them.
    */
-  async createRoom({ agentIds = [], personIds = [], sourceKey = null, category, label } = {}) {
+  async createRoom({ requestId, ...opts } = {}) {
+    const id = typeof requestId === 'string' && requestId ? requestId.slice(0, 200) : null;
+    if (!id) return this._createRoom(opts);
+    const now = Date.now();
+    for (const [k, v] of this._createRequests) if (now - v.at > CREATE_REQUEST_TTL_MS) this._createRequests.delete(k);
+    const known = this._createRequests.get(id);
+    if (known) {
+      const room = this.room(await known.made);
+      if (room) return room; // still there; one removed since is made again below
+    }
+    const made = this._createRoom(opts).then(room => room.roomKey);
+    const entry = { at: now, made };
+    this._createRequests.set(id, entry);
+    made.catch(() => { if (this._createRequests.get(id) === entry) this._createRequests.delete(id); });
+    return this.room(await made);
+  }
+
+  async _createRoom({ agentIds = [], personIds = [], sourceKey = null, category, label } = {}) {
     const agents = [...new Set(agentIds.filter(a => typeof a === 'string' && a))];
     const people = [...new Set(personIds.filter(a => typeof a === 'string' && a))];
     const members = [];
