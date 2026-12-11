@@ -62,6 +62,8 @@ export const ROW_FIELDS = new Set([
   'hasActiveSubagentRun', 'observerDigest',
   // Dashboards page: a card's author (Control UI pages/dashboards dashboardAuthor).
   'createdActor', 'owner',
+  // An enabled automation is bound to the chat: completing pauses it, and the complete/delete confirms name them.
+  'hasAutomation',
 ]);
 
 // `sessions.changed` envelope fields (snapshot fields are spread next to these).
