@@ -407,3 +407,7 @@ test('sessions.changed: a row field repeated under `session` is sent once; the b
   // No `session` (older shapes, catalog events): the top-level row is the only copy and stays.
   assert.deepEqual(trimEvent({ sessionKey: 'k', reason: 'patch', label: 'L', internalOnly: 1 }), { sessionKey: 'k', reason: 'patch', label: 'L' });
 });
+
+test('trimRow keeps hasAutomation (complete/delete confirms name the chat\'s automations)', () => {
+  assert.deepEqual(trimRow({ key: 'k', hasAutomation: true, participants: [] }), { key: 'k', hasAutomation: true });
+});
