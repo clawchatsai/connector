@@ -39,6 +39,16 @@ export function uuid() {
   return crypto.randomUUID();
 }
 
+/**
+ * A request URL's path and query parameters. The query is read with the WHATWG parser, as browsers encode it:
+ * `+` is a space (URLSearchParams sends spaces that way), `=` may sit in a value, a stray `%` stays as typed.
+ * A repeated key keeps its last value. The path is returned as sent (still percent-encoded).
+ */
+export function parseRequestUrl(url) {
+  const raw = url || '/';
+  return { urlPath: raw.split('?')[0], query: Object.fromEntries(new URL(raw, 'http://connector.invalid').searchParams) };
+}
+
 export function matchRoute(method, url, pattern) {
   const [pMethod, pPath] = pattern.split(' ');
   if (method !== pMethod) return null;
