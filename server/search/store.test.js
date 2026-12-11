@@ -177,3 +177,95 @@ test('an index made before the per-chat counts gets the columns, backfilled once
   assert.equal(again.search({ q: 'abc' }).results.length, 1, 'documents kept: no reindex');
   again.close();
 });
+
+// ── Batched roster writes (search-batch-writes) ─────────────────────────
+
+const roster = n => Array.from({ length: n }, (_, i) => ({ key: `agent:main:dashboard:r${i}`, agentId: 'main', title: `Chat ${i}`, archived: i % 7 === 0, stamp: 1000 + i }));
+const changesOf = s => s.db.prepare('SELECT total_changes() n').get().n;
+
+test('upsertChats: one call creates the roster; an unchanged roster writes nothing (no title index churn)', () => {
+  const s = new SearchStore(null);
+  assert.equal(s.upsertChats(roster(50)), 50);
+  assert.equal(s.stats().chats, 50);
+  const before = changesOf(s);
+  assert.equal(s.upsertChats(roster(50)), 0);
+  assert.equal(changesOf(s), before, 'no row, trigger or FTS write');
+  assert.equal(s.upsertChats([]), 0);
+});
+
+test('upsertChats applies title, archive and agent changes; the stamp only rises', () => {
+  const s = new SearchStore(null);
+  s.upsertChats([{ key: A, agentId: 'main', title: 'Old title', stamp: 10 }]);
+  assert.equal(s.upsertChats([{ key: A, agentId: 'main', title: 'Renamed chat', stamp: 10 }]), 1);
+  assert.equal(s.getChat(A).title, 'Renamed chat');
+  assert.equal(s.search({ q: 'renamed' }).results[0]?.titleMatch, true, 'title index follows');
+  assert.equal(s.search({ q: 'old' }).results.length, 0);
+  s.upsertChats([{ key: A, agentId: 'main', title: 'Renamed chat', archived: true, stamp: 10 }]);
+  assert.equal(s.getChat(A).archived, 1);
+  s.upsertChats([{ key: A, agentId: 'dev', title: 'Renamed chat', archived: true, stamp: 10 }]);
+  assert.equal(s.getChat(A).agent_id, 'dev');
+  assert.equal(s.upsertChats([{ key: A, agentId: 'dev', title: 'Renamed chat', archived: true, stamp: 5 }]), 0, 'an older stamp changes nothing');
+  assert.equal(s.getChat(A).stamp, 10);
+  s.upsertChats([{ key: A, agentId: 'dev', title: 'Renamed chat', archived: true, stamp: 20 }]);
+  assert.equal(s.getChat(A).stamp, 20);
+  // The single-row path (sessions.changed) behaves the same.
+  assert.equal(s.upsertChat({ key: A, agentId: 'dev', title: 'Renamed chat', archived: true, stamp: 20 }), 0);
+  assert.equal(s.upsertChat({ key: A, agentId: 'dev', title: 'Third', archived: true, stamp: 20 }), 1);
+});
+
+test('deleteChats: one transaction, returns only the keys that existed, documents go with the chat', () => {
+  const s = seeded();
+  assert.deepEqual(s.deleteChats([A, 'agent:main:dashboard:nope', C]), [A, C]);
+  assert.deepEqual(s.chatKeys(), [B]);
+  assert.equal(s.search({ q: 'connector' }).results.length, 0);
+  assert.deepEqual(s.deleteChats([]), []);
+});
+
+test('setMetas: writes new and changed rows, skips unchanged ones and chats not in the index', () => {
+  const s = seeded();
+  const m = { tags: ['proxmox'], summary: 'Restored a VM', keywords: ['vm'] };
+  assert.equal(s.setMetas([{ key: A, ...m }, { key: B, ...m }, { key: 'agent:main:dashboard:gone', ...m }]), 2);
+  assert.equal(s.hasMeta('agent:main:dashboard:gone'), false);
+  const before = changesOf(s);
+  assert.equal(s.setMetas([{ key: A, ...m }, { key: B, ...m }]), 0);
+  assert.equal(changesOf(s), before);
+  assert.equal(s.setMetas([{ key: A, ...m, summary: 'Restored two VMs' }]), 1);
+  assert.equal(s.search({ q: 'two vms' }).results[0]?.key, A);
+});
+
+test('a write transaction slower than slowMs logs one line per operation per minute', () => {
+  const warned = [];
+  let clock = 0;
+  const s = new SearchStore(null, { logger: { warn: m => warned.push(m) }, slowMs: -1, now: () => clock });
+  s.upsertChats(roster(3));
+  s.upsertChats(roster(3));
+  s.deleteChats(['agent:main:dashboard:r0']);
+  assert.equal(warned.length, 2, 'second upsertChats inside the minute is not logged');
+  assert.match(warned[0], /^\[search\] slow store write: upsertChats \d+ms 3$/);
+  assert.match(warned[1], /^\[search\] slow store write: deleteChats \d+ms 1$/);
+  clock += 60_001;
+  s.upsertChats(roster(3));
+  assert.equal(warned.length, 3);
+  // A normal threshold stays quiet for small writes.
+  const quietLog = [];
+  const q = new SearchStore(null, { logger: { warn: m => quietLog.push(m) } });
+  q.upsertChats(roster(20));
+  assert.deepEqual(quietLog, []);
+});
+
+test('the index file runs synchronous=NORMAL; a 500-chat roster pass on disk stays well under the stall threshold', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cc-search-')), 'search.db');
+  const s = new SearchStore(file);
+  assert.equal(s.db.prepare('PRAGMA synchronous').get().synchronous, 1);
+  s.upsertChats(roster(500));
+  const changed = roster(500).map((r, i) => i < 20 ? { ...r, title: `${r.title} renamed`, stamp: r.stamp + 1 } : r);
+  let t = performance.now();
+  s.upsertChats(roster(500).map((r, i) => i < 20 ? changed[i] : r));
+  const withChanges = performance.now() - t;
+  t = performance.now();
+  s.upsertChats(changed);
+  const unchanged = performance.now() - t;
+  assert.ok(withChanges < 50, `pass with 20 changes took ${withChanges.toFixed(1)} ms`);
+  assert.ok(unchanged < 50, `unchanged pass took ${unchanged.toFixed(1)} ms`);
+  s.close();
+});

@@ -270,7 +270,10 @@ export class Tagger {
     if (row) this.search.setMeta(key, { tags: row.tags, summary: row.summary, keywords: row.keywords });
   }
 
-  _copyAllToIndex() { for (const row of this.tags.all()) this._copyToIndex(row.key, row); }
+  /** Every chat's tags into the search index, one transaction (start, legacy import). */
+  _copyAllToIndex() {
+    this.search.setMetas(this.tags.all().map(r => ({ key: r.key, tags: r.tags, summary: r.summary, keywords: r.keywords })));
+  }
 
   /** The pre-gateway ClawChats summaries (once): searchable right away, tagged like history. */
   _importLegacy() {
@@ -284,7 +287,7 @@ export class Tagger {
   /** Rows of chats the (complete) index no longer has: deleted while the connector wasn't running. */
   _prune() {
     const live = new Set(this.search.chatKeys());
-    for (const key of this.tags.keys()) if (!live.has(key) && this.tags.delete(key)) this.announce(key);
+    for (const key of this.tags.deleteMany(this.tags.keys().filter(k => !live.has(k)))) this.announce(key);
   }
 
   // ── Status ────────────────────────────────────────────────────────

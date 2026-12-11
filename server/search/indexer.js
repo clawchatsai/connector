@@ -150,14 +150,15 @@ export class SearchIndexer extends EventEmitter {
     }
     // Learn the whole roster before judging rows: a child can be listed before its parent.
     for (const row of rows) if (row?.key) this.lens.observe(row.key, row);
-    const live = new Set();
-    for (const row of rows) {
-      if (!row?.key || !this._indexable(row.key, row)) continue;
-      live.add(row.key);
-      this.store.upsertChat({ key: row.key, agentId: row.agentId || row.key.split(':')[1] || null, title: titleOf(row), archived: !!row.archived, stamp: stampOf(row) });
-    }
+    const chats = rows.filter(row => row?.key && this._indexable(row.key, row))
+      .map(row => ({ key: row.key, agentId: row.agentId || row.key.split(':')[1] || null, title: titleOf(row), archived: !!row.archived, stamp: stampOf(row) }));
+    // One transaction for the whole roster: a commit per chat blocked the event loop ~1 ms per chat.
+    this.store.upsertChats(chats);
     // Only a complete roster proves a chat is gone.
-    if (complete) for (const key of this.store.chatKeys()) if (!live.has(key)) this._remove(key);
+    if (complete) {
+      const live = new Set(chats.map(c => c.key));
+      for (const key of this.store.deleteChats(this.store.chatKeys().filter(k => !live.has(k)))) this.emit('removed', key);
+    }
     for (const key of this.store.staleKeys()) this._enqueue(key);
     for (const key of this.store.dueForFullRead(this.now() - FULL_READ_EVERY_MS, FULL_READS_PER_PASS)) {
       if (this.store.getChat(key)?.full_at != null) this._enqueue(key, { full: true });

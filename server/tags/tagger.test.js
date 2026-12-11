@@ -307,3 +307,24 @@ test('rename, merge and delete apply everywhere and to future model output', asy
   assert.equal(t.tags.aliases().get('proxmox'), 'pve');
   t.tagger.close();
 });
+
+test('start copies every tag row into the index in one transaction; prune deletes in one and announces each', async () => {
+  const t = setup();
+  t.chat(A, 6); t.chat(B, 6);
+  t.tags.saveAuto(A, { summary: 'Restored VM', tags: ['proxmox'], keywords: [], model: 'x/y', messages: 6 });
+  t.tags.saveAuto(B, { summary: 'Laser show', tags: ['laser'], keywords: [], model: 'x/y', messages: 6 });
+  t.tags.saveAuto(OLD, { summary: 'Gone chat', tags: ['old'], keywords: [], model: 'x/y', messages: 6 });
+  const ops = [];
+  const tx = t.search._tx.bind(t.search);
+  t.search._tx = (op, rows, fn) => { ops.push(op); return tx(op, rows, fn); };
+  t.tagger._copyAllToIndex();
+  assert.deepEqual(ops, ['setMetas']);
+  assert.equal(t.search.search({ q: 'laser' }).results[0]?.tagMatch, true);
+  assert.equal(t.search.hasMeta(OLD), false, 'not in the index: skipped');
+  const announced = [];
+  t.tagger.announce = key => announced.push(key);
+  t.tagger._prune();
+  assert.deepEqual(announced, [OLD]);
+  assert.equal(t.tags.get(OLD), null);
+  assert.ok(t.tags.get(A));
+});
