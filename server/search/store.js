@@ -27,6 +27,19 @@ const HIT_SAMPLE = 5000; // best-ranked hits read per query, to pick each chat's
 export const SNIPPET_OPEN = '\u0002';
 export const SNIPPET_CLOSE = '\u0003';
 const MISSING_FILE_RETRY_MS = 24 * 60 * 60 * 1000;
+const SLOW_WRITE_MS = 100;          // a write that blocks the gateway's event loop longer than this is logged
+const SLOW_WRITE_LOG_EVERY_MS = 60_000; // at most one such line per operation per minute
+
+// A chat row from the gateway roster; DO UPDATE only when something differs, so an unchanged roster
+// writes nothing (no page writes, no chats_fts title churn). The stamp only ever rises.
+const UPSERT_CHAT = `INSERT INTO chats (key, agent_id, title, archived, stamp) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(key) DO UPDATE SET agent_id = excluded.agent_id, title = excluded.title, archived = excluded.archived,
+    stamp = MAX(chats.stamp, excluded.stamp)
+  WHERE chats.agent_id IS NOT excluded.agent_id OR chats.title IS NOT excluded.title
+    OR chats.archived IS NOT excluded.archived OR chats.stamp < excluded.stamp`;
+const SET_META = `INSERT INTO chat_meta (key, tag_list, tags, summary, keywords) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(key) DO UPDATE SET tag_list = excluded.tag_list, tags = excluded.tags, summary = excluded.summary, keywords = excluded.keywords
+  WHERE chat_meta.tag_list IS NOT excluded.tag_list OR chat_meta.summary IS NOT excluded.summary OR chat_meta.keywords IS NOT excluded.keywords`;
 
 /**
  * User input → FTS5 query. Every word must appear (AND), each as a prefix so results follow typing;
@@ -78,11 +91,20 @@ const parseList = v => { try { const a = JSON.parse(v || '[]'); return Array.isA
 
 export class SearchStore {
   /** @param {string|null} file  database path; null = in memory (tests) */
-  constructor(file) {
+  /**
+   * @param {object} [o]
+   * @param {{ warn?: Function }} [o.logger]
+   * @param {number} [o.slowMs]  log a write transaction that blocks longer than this
+   * @param {() => number} [o.now]
+   */
+  constructor(file, { logger = console, slowMs = SLOW_WRITE_MS, now = () => Date.now() } = {}) {
     if (file) fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new Database(file || ':memory:');
     if (file) { try { fs.chmodSync(file, 0o600); } catch { /* best effort: copies of transcripts */ } }
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000');
+    Object.assign(this, { log: logger, slowMs, now, _slowLogged: new Map() });
+    // Derived data: NORMAL skips the fsync per commit (WAL stays consistent on a crash; a power loss can
+    // drop the last commits, which the next roster pass refills). global.db (user data) keeps the default.
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000');
     this._open();
   }
 
@@ -144,7 +166,7 @@ export class SearchStore {
   _addChatCounts() {
     const cols = new Set(this.db.prepare('PRAGMA table_info(chats)').all().map(c => c.name));
     if (cols.has('messages') && cols.has('chars')) return;
-    this._tx(() => {
+    this._tx('addChatCounts', null, () => {
       if (!cols.has('messages')) this.db.exec('ALTER TABLE chats ADD COLUMN messages INTEGER NOT NULL DEFAULT 0');
       if (!cols.has('chars')) this.db.exec('ALTER TABLE chats ADD COLUMN chars INTEGER NOT NULL DEFAULT 0');
       this.db.exec(`UPDATE chats SET (messages, chars) = (SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0) FROM docs
@@ -168,16 +190,34 @@ export class SearchStore {
     else this.db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, v);
   }
 
-  _tx(fn) {
+  /**
+   * One write transaction. Every write path that touches more than one row goes through here, so a loop
+   * costs one commit, and one that blocks the event loop longer than `slowMs` shows in our own log
+   * (`[search] slow store write: <op> <ms>ms <rows>`, once a minute per op), not only in the gateway's
+   * stall profiler.
+   */
+  _tx(op, rows, fn) {
+    const start = performance.now();
     this.db.exec('BEGIN IMMEDIATE');
-    try { const r = fn(); this.db.exec('COMMIT'); return r; } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    let r;
+    try { r = fn(); this.db.exec('COMMIT'); } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    this._slowCheck(op, rows, performance.now() - start);
+    return r;
+  }
+
+  _slowCheck(op, rows, ms) {
+    if (ms <= this.slowMs) return;
+    const now = this.now(), last = this._slowLogged.get(op);
+    if (last != null && now - last < SLOW_WRITE_LOG_EVERY_MS) return;
+    this._slowLogged.set(op, now);
+    this.log.warn?.(`[search] slow store write: ${op} ${Math.round(ms)}ms ${rows ?? '-'}`);
   }
 
   close() { try { this.db.close(); } catch { /* closed */ } }
 
   /** Throw everything away (Rebuild). The indexer refills it. */
   reset() {
-    this._tx(() => { this.db.exec('DELETE FROM docs; DELETE FROM chats; DELETE FROM comment_files; DELETE FROM meta'); this._setMeta('schema', String(SCHEMA)); });
+    this._tx('reset', null, () => { this.db.exec('DELETE FROM docs; DELETE FROM chats; DELETE FROM comment_files; DELETE FROM meta'); this._setMeta('schema', String(SCHEMA)); });
   }
 
   /**
@@ -186,7 +226,7 @@ export class SearchStore {
    */
   requireIndexerVersion(version) {
     if (this._meta('indexer') === String(version)) return false;
-    this._tx(() => {
+    this._tx('requireIndexerVersion', null, () => {
       this.db.exec('UPDATE chats SET synced_stamp = -1, cursor = NULL, total = NULL, last_id = NULL');
       this._setMeta('indexer', String(version));
     });
@@ -204,13 +244,33 @@ export class SearchStore {
   chatKeys() { return this.db.prepare('SELECT key FROM chats').all().map(r => r.key); }
 
   /** Title, archive state, agent and change stamp from a gateway row; creates the chat if new. */
-  upsertChat({ key, agentId = null, title = '', archived = false, stamp = 0 }) {
-    this.db.prepare(`INSERT INTO chats (key, agent_id, title, archived, stamp) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET agent_id = excluded.agent_id, title = excluded.title, archived = excluded.archived,
-        stamp = MAX(chats.stamp, excluded.stamp)`).run(key, agentId, title, archived ? 1 : 0, stamp);
+  upsertChat(chat) { return this._upsertChat(this.db.prepare(UPSERT_CHAT), chat); }
+
+  /** The whole roster in one transaction; rows that didn't change write nothing. Returns how many rows changed. */
+  upsertChats(chats) {
+    if (!chats.length) return 0;
+    return this._tx('upsertChats', chats.length, () => {
+      const st = this.db.prepare(UPSERT_CHAT);
+      let n = 0;
+      for (const c of chats) n += this._upsertChat(st, c);
+      return n;
+    });
+  }
+
+  _upsertChat(st, { key, agentId = null, title = '', archived = false, stamp = 0 }) {
+    return Number(st.run(key, agentId, title, archived ? 1 : 0, stamp).changes);
   }
 
   deleteChat(key) { return this.db.prepare('DELETE FROM chats WHERE key = ?').run(key).changes > 0; }
+
+  /** Delete chats (and their documents) in one transaction; returns the keys that existed. */
+  deleteChats(keys) {
+    if (!keys.length) return [];
+    return this._tx('deleteChats', keys.length, () => {
+      const st = this.db.prepare('DELETE FROM chats WHERE key = ?');
+      return keys.filter(k => st.run(k).changes > 0);
+    });
+  }
 
   /** Chats whose transcript changed since they were last indexed (or that failed), oldest change first. */
   staleKeys() {
@@ -234,7 +294,7 @@ export class SearchStore {
    * chat as synced up to `stamp` in the same transaction, so a crash never leaves it marked current.
    */
   writeDocs(key, docs, { full, sessionId, cursor, total = null, lastId = null, stamp, now }) {
-    return this._tx(() => {
+    return this._tx('writeDocs', docs.length, () => {
       if (full) this.db.prepare('DELETE FROM docs WHERE key = ?').run(key);
       const put = this.db.prepare(`INSERT INTO docs (key, message_id, kind, ord, role, ts, text, quote) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(key, message_id, kind, ord) DO UPDATE SET role = excluded.role, ts = excluded.ts, text = excluded.text, quote = excluded.quote
@@ -276,11 +336,23 @@ export class SearchStore {
   /** A chat's tags, summary and keywords; nothing happens for a chat the index doesn't have (yet). */
   setMeta(key, { tags = [], summary = '', keywords = [] }) {
     if (!this.getChat(key)) return false;
-    this.db.prepare(`INSERT INTO chat_meta (key, tag_list, tags, summary, keywords) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET tag_list = excluded.tag_list, tags = excluded.tags, summary = excluded.summary, keywords = excluded.keywords
-      WHERE chat_meta.tag_list IS NOT excluded.tag_list OR chat_meta.summary IS NOT excluded.summary OR chat_meta.keywords IS NOT excluded.keywords`)
-      .run(key, JSON.stringify(tags), tags.join(' '), summary, keywords.join(' · '));
+    this._setMetaRow(this.db.prepare(SET_META), key, { tags, summary, keywords });
     return true;
+  }
+
+  /** Many chats' tags at once (start, legacy import), one transaction; chats not in the index are skipped. Returns rows written. */
+  setMetas(entries) {
+    if (!entries.length) return 0;
+    return this._tx('setMetas', entries.length, () => {
+      const st = this.db.prepare(SET_META), has = this.db.prepare('SELECT 1 FROM chats WHERE key = ?');
+      let n = 0;
+      for (const e of entries) if (has.get(e.key)) n += this._setMetaRow(st, e.key, e);
+      return n;
+    });
+  }
+
+  _setMetaRow(st, key, { tags = [], summary = '', keywords = [] }) {
+    return Number(st.run(key, JSON.stringify(tags), tags.join(' '), summary, keywords.join(' · ')).changes);
   }
 
   hasMeta(key) { return !!this.db.prepare('SELECT 1 FROM chat_meta WHERE key = ?').get(key); }

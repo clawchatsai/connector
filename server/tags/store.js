@@ -51,6 +51,11 @@ export function createTagStore(getGlobalDb, { now = () => Date.now() } = {}) {
     all() { return db().prepare('SELECT * FROM chat_tags').all().map(rowOut); },
     keys() { return db().prepare('SELECT session_key FROM chat_tags').all().map(r => r.session_key); },
     delete(key) { return db().prepare('DELETE FROM chat_tags WHERE session_key = ?').run(key).changes > 0; },
+    /** Delete many rows in one transaction; returns the keys that existed. */
+    deleteMany(keys) {
+      if (!keys.length) return [];
+      return tx(g => { const st = g.prepare('DELETE FROM chat_tags WHERE session_key = ?'); return keys.filter(k => st.run(k).changes > 0); });
+    },
 
     /** Map tag → target ('' = deleted). */
     aliases() { return new Map(db().prepare('SELECT tag, target FROM tag_aliases').all().map(r => [r.tag, r.target])); },

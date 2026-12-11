@@ -265,3 +265,26 @@ test('a connector update that changes indexing re-reads every chat', async () =>
   assert.ok(gw.calls.some(c => c.method === 'chat.history' && !c.cursor && c.limit === 200), 'full read');
   assert.deepEqual(store.staleKeys(), []);
 });
+
+test('a roster pass is one write transaction; chats gone from a complete roster are removed once each', async () => {
+  const gw = fakeGateway();
+  for (let i = 0; i < 30; i++) gw.add(`agent:main:dashboard:r${i}`, [msg(`m${i}`, 'user', `chat ${i}`)]);
+  const { store, indexer } = setup(gw);
+  indexer.onConnected();
+  await indexer.idle();
+  const ops = [];
+  const tx = store._tx.bind(store);
+  store._tx = (op, rows, fn) => { ops.push(op); return tx(op, rows, fn); };
+  gw.chats.delete('agent:main:dashboard:r1');
+  gw.chats.delete('agent:main:dashboard:r2');
+  const removed = [];
+  indexer.on('removed', k => removed.push(k));
+  indexer.connected = false; // the pass only: no transcript syncs
+  await indexer.reconcile();
+  assert.deepEqual(ops, ['upsertChats', 'deleteChats']);
+  assert.deepEqual(removed.sort(), ['agent:main:dashboard:r1', 'agent:main:dashboard:r2']);
+  assert.equal(store.stats().chats, 28);
+  ops.length = 0;
+  await indexer.reconcile();
+  assert.deepEqual(ops, ['upsertChats'], 'nothing to delete: no delete transaction');
+});
