@@ -42,7 +42,7 @@ import { checkRepoDoc } from './peer/notes-sync.js';
 import { connectorVersion } from './peer/version.js';
 import { createHelperSessions } from './helper-sessions.js';
 import { createChatLinks } from './chat-link.js';
-import { send, sendError, parseBody, uuid, matchRoute, setCors } from './util/http.js';
+import { send, sendError, parseBody, uuid, matchRoute, setCors, parseRequestUrl } from './util/http.js';
 
 // PORT is passed via createApp(config.port); env var is read by plugin host (src/index.ts).
 const DEFAULT_PORT = 3001;
@@ -224,9 +224,7 @@ export function createApp(config = {}) {
   }
 
   async function route(req, res) {
-    const [urlPath, queryString] = (req.url || '/').split('?');
-    const query = {};
-    if (queryString) for (const pair of queryString.split('&')) { const [k, v] = pair.split('='); if (k) query[decodeURIComponent(k)] = decodeURIComponent(v || ''); }
+    const { urlPath, query } = parseRequestUrl(req.url);
     const method = req.method;
     let p;
 
