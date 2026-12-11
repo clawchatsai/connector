@@ -56,6 +56,8 @@ export const ROW_FIELDS = new Set([
   'model', 'modelProvider', 'thinkingLevel', 'contextTokens', 'totalTokens', 'totalTokensFresh',
   'inputTokens', 'outputTokens', 'permissionMode', 'workspaceDir', 'contextBudgetStatus', 'fastMode', 'effectiveFastMode',
   'startedAt', 'runtimeMs', 'ccParentKey',
+  // A fork of another chat (sessions.fork / sessions.create fork:true): the sidebar's fork glyph.
+  'forkSource',
   // Subagents panel: a run waiting on its own runs, and the run's live headline.
   'hasActiveSubagentRun', 'observerDigest',
   // Dashboards page: a card's author (Control UI pages/dashboards dashboardAuthor).
