@@ -164,13 +164,13 @@ export class TeamCoordinator {
    * @param {object} opts.store       TeamStore
    * @param {(method: string, params: object, timeoutMs?: number) => Promise<any>} opts.request  gateway RPC
    * @param {(data: string) => void} opts.broadcast  frame to all browsers
-   * @param {object} [opts.helpers]  helper-sessions.js: makes working sessions hidden, gates team chats on the gateway version
+   * @param {object} [opts.helpers]  helper-sessions.js: makes working sessions hidden
    */
   constructor({ store, request, chatAbort = null, broadcast, titler = null, remote = null, helpers = null, logger = console }) {
     this.store = store;
     this.request = request;
     this.helpers = helpers || createHelperSessions({ request: (m, p, t) => this.request(m, p, t), log: logger });
-    this.chatAbort = chatAbort || createChatAbort((m, p, t) => this.request(m, p, t)); // chat.abort, fenced to the run's session where supported (util/chat-abort.js)
+    this.chatAbort = chatAbort || createChatAbort((m, p, t) => this.request(m, p, t)); // chat.abort, fenced to the run's session (util/chat-abort.js)
     this.broadcast = broadcast;
     this.remote = remote; // other people's agents (peer/sharing.js): remoteAgents(), turn(), abort()
     this.titler = titler; // main-model title fallback (controllers/title.js createTitler)
@@ -277,8 +277,6 @@ export class TeamCoordinator {
   }
 
   async _cleanUpHelpers() {
-    // Only where they can be made again hidden: on an older gateway (or one not yet known) the old ones keep working.
-    if (this.helpers.supported() !== true) return { deleted: [], skipped: [] };
     const sources = new Set(this.store.listRooms().map(r => r.sourceKey).filter(Boolean));
     const isRoom = key => !!this.store.getRoom(key);
     const work = this.store.workLanes().filter(w => !sources.has(w.workKey) && !isRoom(w.workKey))
@@ -520,7 +518,6 @@ export class TeamCoordinator {
    * session (it keeps its memory) and is hidden from the thread list.
    */
   async createRoom({ agentIds = [], personIds = [], sourceKey = null, category, label } = {}) {
-    this.helpers.assertSupported(); // its agents' sessions need the dock flag (helper-sessions.js)
     const agents = [...new Set(agentIds.filter(a => typeof a === 'string' && a))];
     const people = [...new Set(personIds.filter(a => typeof a === 'string' && a))];
     const members = [];

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHelperSessions, TEAM_UNSUPPORTED, isDockRow } from './helper-sessions.js';
+import { createHelperSessions, isDockRow } from './helper-sessions.js';
 
 const quiet = { info() {}, warn() {} };
 function gw(handler = () => ({ ok: true })) {
@@ -10,7 +10,7 @@ function gw(handler = () => ({ ok: true })) {
 
 test('create: sessions.create with the dock surface and the given restrictions, nothing else', async () => {
   const g = gw();
-  const h = createHelperSessions({ request: g.request, gatewayVersion: () => '2026.11.6', log: quiet });
+  const h = createHelperSessions({ request: g.request, log: quiet });
   await h.create({ key: 'agent:a:dashboard:1', agentId: 'a', label: 'A · team chat 12345678' });
   await h.create({ key: 'agent:g:dashboard:2', agentId: 'g', label: 'P · R · abcdef', permissionMode: 'guarded', toolOverrides: { deny: ['x'] }, cwd: '/w/f' });
   assert.deepEqual(g.calls.map(c => c.p), [
@@ -19,20 +19,7 @@ test('create: sessions.create with the dock surface and the given restrictions, 
   ]);
 });
 
-test('version gate: older than 2026.11.6 refuses before any call; newer and betas pass; unknown tries', async () => {
-  for (const [v, ok] of [['2026.11.5', false], ['2026.9.7', false], ['v2026.11.6', true], ['2026.12.1-beta.2', true], ['2027.1.0', true], [null, null]]) {
-    const h = createHelperSessions({ request: async () => ({}), gatewayVersion: () => v, log: quiet });
-    assert.equal(h.supported(), ok, String(v));
-  }
-  const g = gw();
-  const old = createHelperSessions({ request: g.request, gatewayVersion: () => '2026.9.7', log: quiet });
-  await assert.rejects(old.create({ key: 'k', agentId: 'a' }), e => e.message === TEAM_UNSUPPORTED && e.code === 'gateway_too_old');
-  assert.equal(g.calls.length, 0);
-});
-
-test('unknown version: a gateway refusing the surface property gets the update message; other errors pass through', async () => {
-  const refuse = createHelperSessions({ request: async () => { throw new Error('invalid sessions.create params: must NOT have additional properties (surface)'); }, log: quiet });
-  await assert.rejects(refuse.create({ key: 'k', agentId: 'a' }), new RegExp(TEAM_UNSUPPORTED.slice(0, 30)));
+test('a refused create passes the gateway error through', async () => {
   const other = createHelperSessions({ request: async () => { throw new Error('label already in use: X'); }, log: quiet });
   await assert.rejects(other.create({ key: 'k', agentId: 'a', label: 'X' }), /label already in use/);
 });

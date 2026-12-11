@@ -109,7 +109,7 @@ export class SharingManager {
   constructor({ getDb, request, chatAbort = null, key, gatewayId, signal, openPeer, broadcast = () => {}, log = console, resendBackoffMs = RESEND_BACKOFF_MS, recovery = { waitMs: RECOVERY_WAIT_MS, pollMs: RECOVERY_POLL_MS }, version = connectorVersion(), holdApprovals = null, helpers = null }) {
     Object.assign(this, { getDb, request, key, gatewayId, signal, openPeer, broadcast, log, resendBackoffMs, recovery, version, holdApprovals });
     this.helpers = helpers || createHelperSessions({ request: (m, p, t) => this.request(m, p, t), log }); // guest sessions, hidden
-    this.chatAbort = chatAbort || createChatAbort((m, p, t) => this.request(m, p, t)); // Stop, fenced where supported
+    this.chatAbort = chatAbort || createChatAbort((m, p, t) => this.request(m, p, t)); // Stop, fenced to the run's session
     this._shares = [];            // latest share-list from the signal server
     this.serverEnabled = false;   // the signal server sends a share-list only to accounts with sharing on
     this._links = new Map();      // shareId -> PeerLink (requester side, one per share)
@@ -1230,15 +1230,11 @@ export class SharingManager {
   }
 
   /**
-   * Archive a session. 2026.11.x needs the session id it expects (a lifecycle patch); 9.x has no such field.
-   * Returns whether it worked.
+   * Archive a session: a lifecycle patch fenced by the session id it expects. Returns whether it worked.
    */
   async _archive(key, sessionId = null) {
     const id = sessionId || await this.request('sessions.describe', { key }, 5000).then(r => r?.session?.sessionId || null, () => null);
-    const patch = p => this.request('sessions.patch', p).then(() => true);
-    return patch({ key, archived: true, ...(id ? { expectedSessionId: id } : {}) })
-      .catch(e => (/expectedSessionId|unexpected property|additional/i.test(e.message) && id ? patch({ key, archived: true }) : false))
-      .catch(() => false);
+    return this.request('sessions.patch', { key, archived: true, ...(id ? { expectedSessionId: id } : {}) }).then(() => true, () => false);
   }
 
   /** The (share, room, agent) session on this gateway: the room's, out of the chat list; read in Settings → People → <name>. { sessionKey, created } */

@@ -170,7 +170,7 @@ let _serviceState: ServiceState = 'stopped';
 let _serviceError = '';
 /** The background startup, so stop() can wait for it to unwind. */
 let _startupRun: Promise<void> | null = null;
-/** Progress-card reminder for claude-cli chats (server/progress-reminder.js): 'active' | 'blocked' | 'off' | 'unsupported'. */
+/** Progress-card reminder for claude-cli chats (server/progress-reminder.js): 'active' | 'blocked' | 'off'. */
 let _progressReminder = 'off';
 let _projectInstructions = 'off'; // 'active' | 'blocked' | 'off' (server/project-instructions.js)
 let _progressReminderBlockLogged = false;

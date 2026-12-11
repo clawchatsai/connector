@@ -11,7 +11,6 @@ import { persistedButNotApplied } from './guest-agent.js';
 const PERSONALITY_FILES = ['SOUL.md', 'IDENTITY.md'];
 const agentName = a => a?.identity?.name || a?.name || a?.id;
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const isValidation = e => /invalid|unexpected property|must not have additional|unknown (key|field)|unrecognized/i.test(e?.message || '');
 
 export const copyIdFor = (agentId, personKey, kind) => `${agentId}-${kind}-${copySlug(personKey)}`;
 
@@ -84,18 +83,7 @@ const homeOf = src => (typeof src.workspace === 'string' && src.workspace.starts
 const stagingDir = (home, wantId) => (home ? path.join(path.dirname(home), `.clawchats-staging-${wantId}`) : undefined);
 
 async function createAgent(request, params, wantId) {
-  try {
-    return (await request('agents.create', { ...params, agentId: wantId }, 60_000)).agentId;
-  } catch (e) {
-    if (!isValidation(e)) throw e;
-    // 2026.9.x: no agentId; the id comes from the name. Two people with the same first name: the second gets the
-    // slug's short hash in its name (and so in its id).
-    try { return (await request('agents.create', params, 60_000)).agentId; }
-    catch (e2) {
-      if (!/exist|already|duplicate|taken|in use/i.test(e2.message)) throw e2;
-      return (await request('agents.create', { ...params, name: `${params.name.slice(0, -1)} ${wantId.slice(-4)})` }, 60_000)).agentId;
-    }
-  }
+  return (await request('agents.create', { ...params, agentId: wantId }, 60_000)).agentId;
 }
 
 /** Point an agent at a folder in config (no files written there). */
@@ -118,8 +106,6 @@ async function setWorkspace(request, agentId, workspace) {
 
 function toolsWritten(cfg, copyId, tools) {
   const have = cfg?.parsed?.agents?.entries?.[copyId]?.tools;
-  // 2026.9.x has no tools.openclaw (patchTools drops it there).
-  if (have && !have.openclaw && tools.openclaw) { const { openclaw, ...rest } = tools; tools = rest; }
   return JSON.stringify(sortDeep(have || null)) === JSON.stringify(sortDeep(tools));
 }
 const sortDeep = v => (Array.isArray(v) ? v.map(sortDeep) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sortDeep(v[k])])) : v);
@@ -137,7 +123,6 @@ async function patchTools(request, copyId, tools, cfg) {
     catch (e) {
       if (persistedButNotApplied(e, copyId)) return true;
       if (/hash|changed since|conflict/i.test(e.message) && attempt < 2) { cfg = await request('config.get', {}, 30_000); continue; }
-      if (isValidation(e) && tools.openclaw) { const { openclaw, ...rest } = tools; tools = rest; continue; } // older gateway
       throw e;
     }
   }

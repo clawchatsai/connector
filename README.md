@@ -31,7 +31,9 @@ The signaling server only facilitates the handshake. After step 4, it is out of 
 
 ## Installation
 
-Requires OpenClaw 2026.9.7 or newer on the machine that runs your gateway.
+Requires OpenClaw 2026.12.1 or newer on the machine that runs your gateway. Older gateways stay on
+connector 0.4.x (OpenClaw 2026.11 picks it by itself; otherwise install `npm:@clawchatsai/connector@0.4.19`)
+and app.clawchats.ai; update OpenClaw (`openclaw update`) and install again to get the current one.
 
 ```bash
 openclaw gateway stop && openclaw plugins install npm:@clawchatsai/connector --force --accept-capabilities && openclaw gateway start
@@ -116,7 +118,7 @@ OpenClaw tells the agent about its task progress card only when the chat runs on
 openclaw config set plugins.entries.connector.hooks.allowConversationAccess true
 ```
 
-This needs OpenClaw 2026.11.6 or later: on older gateways a claude-cli agent's `progress_card` calls fail in the gateway, so the connector doesn't add the reminder there. The change applies without a gateway restart. Until it's set, the gateway log says once per start that the reminder is blocked, and ClawChats shows a one-time tip in claude-cli chats.
+The change applies without a gateway restart. Until it's set, the gateway log says once per start that the reminder is blocked, and ClawChats shows a one-time tip in claude-cli chats.
 
 **What the setting grants:** read access to conversation content in the connector's prompt hooks. The gateway has one switch for every hook that can see a chat's messages, so turning it on would let any such hook of the connector read them. The connector registers two `before_prompt_build` hooks, and neither reads the conversation. This one looks only at the chat's model provider and session key, and on claude-cli chats (not the agent's main session, not subagents) it appends one fixed line about `progress_card` to the system prompt. The other adds [project instructions](#project-instructions). Neither stores nor sends anything anywhere.
 

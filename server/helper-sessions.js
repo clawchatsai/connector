@@ -1,53 +1,26 @@
 // Room helper sessions: the sessions agents actually run in for a team chat, a member's working session
 // (team.js) and a copy's guest session (peer/sharing.js). Nobody opened them as chats, so they're made as dock
-// conversations (`sessions.create { surface: 'plugin-dock' }`, OpenClaw 2026.11.6+): the gateway leaves those out of
-// the Control UI's chat list, its search and Workboard (`excludeDock`), while runs, owner, access and sharing stay
-// those of an ordinary session. Before this they were plain chats and showed in every client but ClawChats (F5).
-// Team chats need a gateway with the flag (Houman, 2026-11-22): on an older one this refuses, with a message.
-
-import { parseGatewayVersion } from './util/chat-abort.js';
+// conversations (`sessions.create { surface: 'plugin-dock' }`): the gateway leaves those out of the Control UI's
+// chat list, its search and Workboard (`excludeDock`), while runs, owner, access and sharing stay those of an
+// ordinary session. Before this they were plain chats and showed in every client but ClawChats (F5).
 
 export const DOCK_SURFACE = 'plugin-dock';
-export const TEAM_MIN_GATEWAY = [2026, 11, 6];
-export const TEAM_UNSUPPORTED = `Team chats need OpenClaw ${TEAM_MIN_GATEWAY.join('.')} or newer on this gateway. Update OpenClaw (openclaw update) and try again.`;
 
 /** A row the gateway keeps out of ordinary session lists (a dock conversation). */
 export const isDockRow = row => !!row && (row.isDock === true || row.createdSurface === DOCK_SURFACE);
 
-const atLeast = (v, min) => { for (let i = 0; i < 3; i++) if (v[i] !== min[i]) return v[i] > min[i]; return true; };
-const unsupported = () => Object.assign(new Error(TEAM_UNSUPPORTED), { code: 'gateway_too_old' });
-
 /**
  * @param {object} opts
  * @param {(method: string, params: object, timeoutMs?: number) => Promise<any>} opts.request  gateway RPC
- * @param {() => string|null|undefined} [opts.gatewayVersion]  the connected gateway's version (hello-ok server.version)
  */
-export function createHelperSessions({ request, gatewayVersion = () => null, log = console }) {
+export function createHelperSessions({ request, log = console }) {
   return {
-    /** false: the gateway is older than team chats need; null: its version is unknown (a create will tell). */
-    supported() {
-      const v = parseGatewayVersion(gatewayVersion());
-      return v ? atLeast(v, TEAM_MIN_GATEWAY) : null;
-    },
-
-    /** Throws the "update OpenClaw" error on a gateway known to be too old. */
-    assertSupported() {
-      if (this.supported() === false) throw unsupported();
-    },
-
     /** Make a helper session, hidden as a dock conversation. Same params as `sessions.create` otherwise. */
     async create({ key, agentId, label, cwd = null, permissionMode = null, toolOverrides = null }) {
-      this.assertSupported();
-      try {
-        await request('sessions.create', {
-          key, agentId, surface: DOCK_SURFACE,
-          ...(label ? { label } : {}), ...(permissionMode ? { permissionMode } : {}), ...(toolOverrides ? { toolOverrides } : {}), ...(cwd ? { cwd } : {}),
-        });
-      } catch (e) {
-        // A gateway that didn't say its version: one without the flag refuses it as an unknown property.
-        if (/surface/.test(e.message) && /unexpected|additional|unknown|must NOT have/i.test(e.message)) throw unsupported();
-        throw e;
-      }
+      await request('sessions.create', {
+        key, agentId, surface: DOCK_SURFACE,
+        ...(label ? { label } : {}), ...(permissionMode ? { permissionMode } : {}), ...(toolOverrides ? { toolOverrides } : {}), ...(cwd ? { cwd } : {}),
+      });
       return key;
     },
 

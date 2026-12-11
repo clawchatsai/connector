@@ -34,7 +34,7 @@
       "./dist/index.js"
     ],
     "install": {
-      "minHostVersion": ">=2026.9.7"
+      "minHostVersion": ">=2026.12.1"
     }
   },
   "devDependencies": {

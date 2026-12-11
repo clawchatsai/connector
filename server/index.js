@@ -8,7 +8,6 @@ import { Database } from './bootstrap/native.js';
 import { GATEWAY_WS_URL, AUTH_TOKEN, discoverWorkspaceDir } from './config.js';
 import { DebugLogger } from './debug.js';
 import { GatewayClient } from './gateway.js';
-import { LostAllowRetry } from './approval-retry.js';
 import { withGatewayRetry } from './util/gateway-retry.js';
 import { createChatAbort } from './util/chat-abort.js';
 import { handleServeFile, handleWorkspaceList, handleWorkspaceFileRead, handleWorkspaceFileWrite, handleWorkspaceFileDelete, handleWorkspaceUpload, handleWorkspaceCreate, handleWorkspaceMove, handleWorkspaceCopy } from './controllers/filesystem.js';
@@ -101,12 +100,12 @@ export function createApp(config = {}) {
   // UNAVAILABLE; util/gateway-retry.js). Frames a browser relays don't pass here: the frontend retries those.
   const gwRequest = withGatewayRetry((m, p, t) => gatewayClient.request(m, p, t));
   // Stop for the connector's own runs, fenced to the run's session where the gateway supports it (util/chat-abort.js).
-  const chatAbort = createChatAbort(gwRequest, { hello: () => gatewayClient.hello });
+  const chatAbort = createChatAbort(gwRequest);
   // Gateway sharing (server/peer/): other people's agents in team chats, and ours in theirs. The
   // plugin host (src/index.ts) supplies the signal server link and the peer transport (config.peer).
   const peerKey = loadOrCreatePeerKey(DATA_DIR);
   // A team chat's own sessions (agents' working sessions, guest sessions), made hidden (server/helper-sessions.js).
-  const helpers = createHelperSessions({ request: gwRequest, gatewayVersion: () => gatewayClient.hello?.server?.version });
+  const helpers = createHelperSessions({ request: gwRequest });
   const sharing = config.peer ? new SharingManager({
     helpers,
     holdApprovals: () => gatewayClient.holdApprovals(),
@@ -115,8 +114,6 @@ export function createApp(config = {}) {
   }) : null;
   // Team chats: several agents in one thread (server/team.js).
   const team = new TeamCoordinator({ store: createTeamStore(() => globalDbCache.get()), request: gwRequest, chatAbort, broadcast, titler: createTitler(config.llm), remote: sharing, helpers });
-  // Exec Allows the gateway lost after a session change (OpenClaw 2026.9.7+; server/approval-retry.js).
-  const lostAllows = new LostAllowRetry({ request: gwRequest });
   gatewayClient.lens = new SessionLens({ broadcast, request: gwRequest, extras, team });
   // Project instructions: the plugin's before_prompt_build hook asks this for each turn (server/project-instructions.js).
   const projectInstructions = createProjectInstructions({ lens: gatewayClient.lens, team, extras });
@@ -172,14 +169,13 @@ export function createApp(config = {}) {
     if (msg.event === 'sessions.changed') { try { searchIndexer?.onSessionsChanged(msg.payload); } catch (e) { console.warn(`[search] change: ${e.message}`); } }
   };
   gatewayClient.onApprovalEvent = msg => {
-    sharing?.onApprovalEvent(msg); lostAllows.onApprovalEvent(msg);
+    sharing?.onApprovalEvent(msg);
     try { push.notifier.onApprovalEvent(msg); } catch (e) { console.warn(`[push] approval: ${e.message}`); }
   };
   gatewayClient.onConnected = () => {
     sharing?.migrateGuestAgents().catch(e => console.warn(`[sharing] guest migration failed: ${e.message}`)); searchIndexer?.onConnected();
     // A previous connector stopped mid-round or mid-Allow (a plugin reload hands running turns over to this one).
     team.recover().then(() => team.cleanUpHelpers()).catch(e => console.warn(`[team] helper cleanup failed: ${e.message}`));
-    lostAllows.recheckRecent();
   };
   gatewayClient.onDisconnected = () => searchIndexer?.onDisconnected();
   // Renamed agents: shares re-issued with the new names, copies of rooms here told (peer/sharing.js, team.js).

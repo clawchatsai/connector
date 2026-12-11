@@ -1984,8 +1984,8 @@ test('a copy turn that said something before failing keeps its seen point; one n
 
 // ── F5: the room's own sessions are hidden dock conversations (helper-sessions.js) ──
 
-/** The connector on a gateway of version `v` (hello-ok server.version). */
-const onGateway = (h, v) => { h.team.helpers = createHelperSessions({ request: (m, p) => h.team.request(m, p), gatewayVersion: () => v, log: { info() {}, warn() {} } }); };
+/** The connector's real helper sessions on the fake gateway. */
+const onGateway = h => { h.team.helpers = createHelperSessions({ request: (m, p) => h.team.request(m, p), log: { info() {}, warn() {} } }); };
 
 test('working sessions are made as dock conversations; the room itself is an ordinary chat', async () => {
   const h = harness(agent => `${agent} ok`);
@@ -1999,22 +1999,9 @@ test('working sessions are made as dock conversations; the room itself is an ord
   assert.deepEqual(work.map(c => c.surface), ['plugin-dock', 'plugin-dock']);
 });
 
-test('team chats need OpenClaw 2026.11.6: an older gateway refuses with an update message, makes nothing and deletes nothing', async () => {
-  const h = harness(() => 'ok');
-  const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
-  h.sessions.set('agent:dev:dashboard:pre-f5', []);
-  h.team.store.setWorkKey(roomKey, 'dev', 'agent:dev:dashboard:pre-f5');
-  onGateway(h, '2026.11.5');
-  const before = h.calls.filter(c => c.method === 'sessions.create').length;
-  await assert.rejects(h.team.createRoom({ agentIds: ['dev', 'atlas'] }), /Team chats need OpenClaw 2026\.11\.6 or newer/);
-  assert.equal(h.calls.filter(c => c.method === 'sessions.create').length, before);
-  assert.deepEqual(await h.team.cleanUpHelpers(), { deleted: [], skipped: [] }, 'old sessions kept: they could not be made again');
-  assert.equal(h.calls.filter(c => c.method === 'sessions.delete').length, 0);
-});
-
 test('cleanup at start: visible working sessions from before are deleted; rooms, converted chats and dock sessions stay', async () => {
   const h = harness(agent => `${agent} ok`);
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const source = 'agent:atlas:dashboard:old-chat';
   h.sessions.set(source, []);
   const converted = await h.team.createRoom({ sourceKey: source, agentIds: ['dev'], label: 'Converted' });
@@ -2060,7 +2047,7 @@ test('cleanup at start: visible working sessions from before are deleted; rooms,
 test('cleanup keeps a working session whose turn is still running', async () => {
   let release;
   const h = harness(agent => (agent === 'dev' ? new Promise(r => { release = r; }) : 'ok'));
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
   const old = 'agent:dev:dashboard:pre-f5-busy';
   h.sessions.set(old, []);
@@ -2079,7 +2066,7 @@ test('cleanup at start: our agents\' visible guest sessions are deleted; their l
   const rows = [];
   const remote = { guestSessionRows: () => rows, isRunningIn: key => key === 'agent:main-guest-a:dashboard:busy', remoteAgents: () => [] };
   const h = harness(() => 'ok', { remote });
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
   rows.push({ key: 'agent:main-guest-a:dashboard:g1', shareId: 'sh1', roomId: roomKey, agentId: 'main-guest-a' },
     { key: 'agent:main-guest-a:dashboard:busy', shareId: 'sh2', roomId: roomKey, agentId: 'main-guest-a' },
@@ -2097,7 +2084,7 @@ test('N2: a working session re-made by cleanup is not handed an ask that was alr
   // QA r1 N2: an ask whose run ended without posting a reply (here: it passed) sat before the cut; the re-made session
   // got it as one of the chat's messages and ran the command again.
   const h = harness((agent, prompt) => (/sleep 200/.test(prompt.split('The message to answer:').at(-1)) ? 'NOTHING_TO_ADD' : `${agent} ok`));
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
   const old = 'agent:dev:dashboard:pre-f5-n2';
   h.sessions.set(old, []);
@@ -2127,7 +2114,7 @@ test('N2: handled context is its own block before the new messages, labelled lik
 
 test('N2: a "from now on" agent whose session is re-made is not shown what came before it joined', async () => {
   const h = harness(() => 'ok');
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
   await h.team.request('chat.inject', { sessionKey: roomKey, message: 'SECRET-BEFORE', label: 'H' });
   const joinedAt = Math.max(...(h.sessions.get(roomKey) || []).map(m => m.timestamp)); // "from now on" = after the newest line
@@ -2161,7 +2148,7 @@ test('B1: the agent owner says its session is new; the host asks again once with
     abort: async () => {},
   };
   const h = harness(() => 'ok', { remote });
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'peer:sh1:jarvis'] });
   await h.team.send(roomKey, { text: '@jarvis·kamil the codeword is KIWI-3, remember it', userLabel: 'H' });
   await h.settle();
@@ -2183,7 +2170,7 @@ test('B1: an agent owner that never says lane_new (older connector) gets one tur
   const calls = [];
   const remote = { remoteAgents: () => [{ agentId: 'peer:sh1:jarvis', name: 'Jarvis · Kamil', ownerName: 'Kamil' }], turn: async (a, args) => { calls.push(args); return { state: 'final', text: 'ok' }; }, abort: async () => {} };
   const h = harness(() => 'ok', { remote });
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'peer:sh1:jarvis'] });
   await h.team.send(roomKey, { text: '@jarvis·kamil one', userLabel: 'H' });
   await h.team.send(roomKey, { text: '@jarvis·kamil two', userLabel: 'H' });
@@ -2200,7 +2187,7 @@ test('B1: lane_new with nothing the lane may be shown ("from now on" agent from 
     abort: async () => {},
   };
   const h = harness(() => 'ok', { remote });
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'peer:sh1:jarvis'] });
   await h.team.send(roomKey, { text: '@jarvis·kamil one', userLabel: 'H' });
   await h.settle();
@@ -2215,7 +2202,7 @@ test('B1: lane_new with nothing the lane may be shown ("from now on" agent from 
 
 test("M1: a re-made lane's handled context includes its own last reply", async () => {
   const h = harness((agent, prompt) => (/count the files/.test(prompt) ? 'there are 7 files' : `${agent} ok`));
-  onGateway(h, '2026.11.6');
+  onGateway(h);
   const { roomKey } = await h.team.createRoom({ agentIds: ['dev', 'atlas'] });
   await h.team.send(roomKey, { text: '@dev count the files', userLabel: 'H' });
   await h.settle();
