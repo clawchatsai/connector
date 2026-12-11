@@ -41,7 +41,9 @@ test('no browser: no approval-client connection; main connection never declares 
   c.connect();
   await wait(200);
   assert.equal(gw.conns.length, 1);
-  assert.deepEqual(gw.conns[0].params.caps, ['tool-events', 'chat-queue-status']);
+  // Pinned on purpose (gateway.js GATEWAY_CAPS): each cap changes what the gateway sends every browser.
+  assert.deepEqual(gw.conns[0].params.caps, ['tool-events', 'chat-queue-status', 'model-selection-policy',
+    'chat-only-assistant-text', 'hello-health-on-demand', 'health-summary', 'hello-presence-self']);
   assert.equal(gw.approvalConns().length, 0);
   c.close();
   await new Promise(r => gw.wss.close(r));
@@ -58,6 +60,7 @@ test('a browser attaches: approval-client connection with the approvals cap; its
   await wait(200);
   const [ac] = gw.approvalConns();
   assert.ok(ac, 'approval-client connection opened');
+  assert.deepEqual(ac.params.caps, ['approvals', 'chat-only-assistant-text', 'hello-health-on-demand', 'health-summary', 'hello-presence-self']);
   assert.deepEqual(ac.params.scopes.includes('operator.approvals'), true);
   ac.ws.send(JSON.stringify({ type: 'event', event: 'plugin.approval.requested', payload: { id: 'plugin:1' } }));
   ac.ws.send(JSON.stringify({ type: 'event', event: 'sessions.changed', payload: {} }));

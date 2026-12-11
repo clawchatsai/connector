@@ -147,12 +147,18 @@ export function trimRow(row) {
   return out;
 }
 
+/**
+ * A `sessions.changed` payload for browsers. 12.x events spread the row next to the envelope and repeat it under `session`;
+ * browsers merge `{ ...payload, ...payload.session }` (chat-store.js _applyChanged), so a row field `session` carries is sent
+ * once, inside it (about half of each event).
+ */
 export function trimEvent(payload) {
   const out = {};
+  const session = payload.session && typeof payload.session === 'object' ? payload.session : null;
   for (const k of Object.keys(payload)) {
-    if (EVENT_ENVELOPE.has(k) || ROW_FIELDS.has(k)) out[k] = payload[k];
+    if (EVENT_ENVELOPE.has(k) || (ROW_FIELDS.has(k) && !(session && k in session))) out[k] = payload[k];
   }
-  if (payload.session && typeof payload.session === 'object') out.session = trimRow(payload.session);
+  if (session) out.session = trimRow(session);
   return out;
 }
 

@@ -95,7 +95,8 @@ export class SearchStore {
         key TEXT PRIMARY KEY, agent_id TEXT, session_id TEXT, title TEXT NOT NULL DEFAULT '',
         archived INTEGER NOT NULL DEFAULT 0, stamp INTEGER NOT NULL DEFAULT 0, synced_stamp INTEGER NOT NULL DEFAULT -1,
         cursor TEXT, total INTEGER, last_id TEXT, synced_at INTEGER, full_at INTEGER, docs INTEGER NOT NULL DEFAULT 0,
-        error TEXT, error_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0);
+        error TEXT, error_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, messages INTEGER NOT NULL DEFAULT 0,
+        chars INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS docs (
         id INTEGER PRIMARY KEY, key TEXT NOT NULL REFERENCES chats(key) ON DELETE CASCADE,
         message_id TEXT NOT NULL, kind TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0,
@@ -131,7 +132,24 @@ export class SearchStore {
         INSERT INTO meta_fts(meta_fts, rowid, tags, summary, keywords) VALUES ('delete', old.rowid, old.tags, old.summary, old.keywords);
         INSERT INTO meta_fts(rowid, tags, summary, keywords) VALUES (new.rowid, new.tags, new.summary, new.keywords); END;
     `);
+    this._addChatCounts();
     this._setMeta('schema', String(SCHEMA));
+  }
+
+  /**
+   * chats.messages / chats.chars (connector 0.5): per-chat counts kept by writeDocs, so the tagger's every-10-minute
+   * sweep and its status read the chats table instead of scanning every message body in docs (a ~0.5 s event-loop
+   * stall on a large index with a cold page cache). Indexes made before them get the columns and one backfill.
+   */
+  _addChatCounts() {
+    const cols = new Set(this.db.prepare('PRAGMA table_info(chats)').all().map(c => c.name));
+    if (cols.has('messages') && cols.has('chars')) return;
+    this._tx(() => {
+      if (!cols.has('messages')) this.db.exec('ALTER TABLE chats ADD COLUMN messages INTEGER NOT NULL DEFAULT 0');
+      if (!cols.has('chars')) this.db.exec('ALTER TABLE chats ADD COLUMN chars INTEGER NOT NULL DEFAULT 0');
+      this.db.exec(`UPDATE chats SET (messages, chars) = (SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0) FROM docs
+        WHERE docs.key = chats.key AND docs.kind = 'message')`);
+    });
   }
 
   _dropAll() {
@@ -222,10 +240,12 @@ export class SearchStore {
         ON CONFLICT(key, message_id, kind, ord) DO UPDATE SET role = excluded.role, ts = excluded.ts, text = excluded.text, quote = excluded.quote
         WHERE docs.text IS NOT excluded.text OR docs.quote IS NOT excluded.quote OR docs.role IS NOT excluded.role OR docs.ts IS NOT excluded.ts`);
       for (const d of docs) put.run(key, d.messageId, d.kind, d.ord || 0, d.role, d.ts ?? null, d.text, d.quote || '');
-      const count = this.db.prepare('SELECT COUNT(*) n FROM docs WHERE key = ?').get(key).n;
+      // This chat's pages are hot now: count here, not in a later scan over every chat (messageCount, taggable).
+      const { count, messages, chars } = this.db.prepare(`SELECT COUNT(*) count, COUNT(*) FILTER (WHERE kind = 'message') messages,
+        COALESCE(SUM(LENGTH(text)) FILTER (WHERE kind = 'message'), 0) chars FROM docs WHERE key = ?`).get(key);
       this.db.prepare(`UPDATE chats SET session_id = ?, cursor = ?, total = ?, last_id = ?, synced_stamp = MAX(synced_stamp, ?), synced_at = ?,
-        full_at = CASE WHEN ? THEN ? ELSE full_at END, docs = ?, error = NULL, error_at = NULL, attempts = 0 WHERE key = ?`)
-        .run(sessionId ?? null, cursor ?? null, total, lastId, stamp, now, full ? 1 : 0, now, count, key);
+        full_at = CASE WHEN ? THEN ? ELSE full_at END, docs = ?, messages = ?, chars = ?, error = NULL, error_at = NULL, attempts = 0 WHERE key = ?`)
+        .run(sessionId ?? null, cursor ?? null, total, lastId, stamp, now, full ? 1 : 0, now, count, messages, chars, key);
       return count;
     });
   }
@@ -270,12 +290,11 @@ export class SearchStore {
     return this.db.prepare('SELECT role, kind, text, quote, ts FROM docs WHERE key = ? ORDER BY ts, id').all(key);
   }
 
-  messageCount(key) { return this.db.prepare("SELECT COUNT(*) n FROM docs WHERE key = ? AND kind = 'message'").get(key).n; }
+  messageCount(key) { return this.db.prepare('SELECT messages FROM chats WHERE key = ?').get(key)?.messages ?? 0; }
 
-  /** Chats with at least `minMessages` messages: key, title, change stamp, message count, text size. */
+  /** Chats with at least `minMessages` messages: key, title, change stamp, message count, text size. Reads chats only. */
   taggable(minMessages) {
-    return this.db.prepare(`SELECT c.key, c.title, c.stamp, COUNT(*) messages, SUM(LENGTH(d.text)) chars FROM chats c
-      JOIN docs d ON d.key = c.key AND d.kind = 'message' GROUP BY c.key HAVING COUNT(*) >= ?`).all(minMessages);
+    return this.db.prepare('SELECT key, title, stamp, messages, chars FROM chats WHERE messages >= ? ORDER BY key').all(minMessages);
   }
 
   // ── Query ─────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SessionLens, isCandidateKey, trimRow, rowVerdict } from './session-lens.js';
+import { SessionLens, isCandidateKey, trimRow, trimEvent, rowVerdict, ROW_FIELDS } from './session-lens.js';
 
 const CHAT = 'agent:main:dashboard:abc';
 const LEGACY = 'agent:main:proxmox:chat:1234';
@@ -30,7 +30,8 @@ test('a child of an unresolved parent stays hidden, even for partial events', ()
 test('visible change is trimmed; catalog events pass', () => {
   const { l } = lens();
   const f = l.sessionsChanged({ sessionKey: CHAT, reason: 'patch', ts: 5, label: 'Hi', category: 'Default', participants: [1, 2], swarm: {}, session: { key: CHAT, label: 'Hi', facets: {}, thinkingOptions: [] } });
-  assert.deepEqual(f.payload, { sessionKey: CHAT, reason: 'patch', ts: 5, label: 'Hi', category: 'Default', session: { key: CHAT, label: 'Hi' } });
+  // label is only inside session (sent once); category isn't there, so it stays at the top.
+  assert.deepEqual(f.payload, { sessionKey: CHAT, reason: 'patch', ts: 5, category: 'Default', session: { key: CHAT, label: 'Hi' } });
   assert.equal(l.sessionsChanged({ sessionKey: DISCORD, reason: 'send', channel: 'discord' }), null);
   assert.deepEqual(l.sessionsChanged({ reason: 'groups', ts: 1 }).payload, { reason: 'groups', ts: 1 });
 });
@@ -388,4 +389,21 @@ test('agents.list: the same avatar keeps its ref; only the newest avatars are ke
   for (let i = 1; i <= 40; i++) list(`r${i}`, url(i));
   assert.equal(l.avatar(first), null);
   assert.ok(l.avatar(list('r41', url(40))));
+});
+
+test('sessions.changed: a row field repeated under `session` is sent once; the browser merge is unchanged', () => {
+  const payload = {
+    sessionKey: 'agent:main:dashboard:x', agentId: 'main', reason: 'agent.run.started', ts: 5,
+    label: 'Old', updatedAt: 4, hasActiveRun: true, contextBudgetStatus: { state: 'ok', pct: 3 }, internalOnly: 'gateway-side',
+    session: { key: 'agent:main:dashboard:x', label: 'New', updatedAt: 5, hasActiveRun: true, contextBudgetStatus: { state: 'ok', pct: 3 }, other: 1 },
+  };
+  const out = trimEvent(payload);
+  const merged = p => ({ ...pick(p), ...pick(p.session) }); // frontend chat-store.js _applyChanged
+  const pick = o => Object.fromEntries(Object.entries(o || {}).filter(([k]) => ROW_FIELDS.has(k)));
+  assert.deepEqual(merged(out), merged(payload));
+  for (const k of ['label', 'updatedAt', 'hasActiveRun', 'contextBudgetStatus']) assert.ok(!(k in out), `${k} only inside session`);
+  assert.deepEqual([out.sessionKey, out.agentId, out.reason, out.ts], ['agent:main:dashboard:x', 'main', 'agent.run.started', 5], 'envelope kept');
+  assert.ok(!('internalOnly' in out) && !('other' in out.session), 'unlisted fields still dropped');
+  // No `session` (older shapes, catalog events): the top-level row is the only copy and stays.
+  assert.deepEqual(trimEvent({ sessionKey: 'k', reason: 'patch', label: 'L', internalOnly: 1 }), { sessionKey: 'k', reason: 'patch', label: 'L' });
 });

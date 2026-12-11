@@ -15,7 +15,7 @@ export class ApprovalClient {
   /**
    * @param {object} o
    * @param {string} o.gatewayWsUrl
-   * @param {(nonce: string) => object} o.connectParams  connect params for this socket (caps: ['approvals'])
+   * @param {(nonce: string) => object} o.connectParams  connect params for this socket (caps: GATEWAY_CAPS.approvals, gateway.js)
    * @param {(data: string) => void} o.onEvent           an approval event frame, as received
    * @param {{ logFrame(direction: string, data: string): void }} o.debugLogger
    */

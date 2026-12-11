@@ -6,6 +6,26 @@ import { ApprovalClient } from './approval-client.js';
 // Per-session run/transcript events; hidden sessions' ones are dropped by the lens.
 const RUN_EVENTS = new Set(['chat', 'agent', 'session.tool', 'session.operation', 'session.observer']);
 export const SCOPES = ['operator.read', 'operator.write', 'operator.admin', 'operator.approvals', 'operator.questions'];
+/**
+ * Client caps on the connector's gateway sockets (connect.params.caps; older gateways ignore unknown caps). Every browser's
+ * traffic rides the main socket: browsers never connect to the gateway themselves (index.js answers their connect).
+ * Ported from the Control UI's list (control-ui-connection) where we read the same data; each entry is what we rely on:
+ * - tool-events: agent tool streams (frontend live-run.js).
+ * - chat-queue-status (11.6+): a queued send is shown from pendingInputs, as in the Control UI. Without it the gateway sends the
+ *   "queued" notice as a chat delta carrying text, which browsers would render as reply text and team chat would keep as a
+ *   stopped turn's partial reply.
+ * - chat-only-assistant-text (12.x): no text-bearing `agent` stream:"assistant" events. They repeat the `chat` stream's text, and
+ *   nothing here or in the browser reads them (narration comes from stream:"item" preambles), so each reply crossed P2P twice.
+ * - hello-health-on-demand, health-summary, hello-presence-self (12.x): a small hello-ok (no cached health, own presence row).
+ *   We read only server.version, features.methods and policy from it (attachmentLimitsOf, chat-abort, helper-sessions).
+ * - model-selection-policy (12.x): models.list rows (and models.snapshot) carry manualSelectionAllowed for the model picker.
+ */
+const LEAN_CAPS = ['chat-only-assistant-text', 'hello-health-on-demand', 'health-summary', 'hello-presence-self'];
+export const GATEWAY_CAPS = Object.freeze({
+  main: Object.freeze(['tool-events', 'chat-queue-status', 'model-selection-policy', ...LEAN_CAPS]),
+  // Forwards approval events only (approval-client.js), but receives every broadcast: the lean caps cut what it parses.
+  approvals: Object.freeze(['approvals', ...LEAN_CAPS]),
+});
 // After the last browser leaves, the approval-client connection stays this long (P2P reconnects, reloads).
 const APPROVAL_CLIENT_GRACE_MS = 10_000;
 
@@ -61,7 +81,7 @@ export class GatewayClient {
     this.approvalClient = new ApprovalClient({
       gatewayWsUrl,
       debugLogger,
-      connectParams: nonce => this._connectParams(nonce, ['approvals']),
+      connectParams: nonce => this._connectParams(nonce, GATEWAY_CAPS.approvals),
       onEvent: data => {
         this.broadcastToBrowsers(data);
         // Sharing tells the room's host while a guest run waits on this gateway's owner (peer/sharing.js onApprovalEvent).
@@ -144,10 +164,7 @@ export class GatewayClient {
     if (msg.type === 'event' && this.onEvent) { try { this.onEvent(msg); } catch (e) { console.error('[gateway] event observer:', e.message); } }
 
     if (msg.type === 'event' && msg.event === 'connect.challenge') {
-      // chat-queue-status (2026.11.6+; older gateways ignore unknown caps): a queued send is shown from pendingInputs,
-      // as in the Control UI. Without it the gateway sends the "queued" notice as a chat delta carrying text, which
-      // browsers would render as reply text and team chat would keep as a stopped turn's partial reply.
-      this.ws.send(JSON.stringify({ type: 'req', id: 'gw-connect-1', method: 'connect', params: this._connectParams(msg.payload?.nonce || '', ['tool-events', 'chat-queue-status']) }));
+      this.ws.send(JSON.stringify({ type: 'req', id: 'gw-connect-1', method: 'connect', params: this._connectParams(msg.payload?.nonce || '', GATEWAY_CAPS.main) }));
       return;
     }
     // hello-ok is kept per connection (server.version: feature checks such as util/chat-abort.js).

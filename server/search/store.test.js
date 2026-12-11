@@ -139,3 +139,41 @@ test('a schema change rebuilds the file instead of migrating it', () => {
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   b.close();
 });
+
+test('message counts live on the chat row: taggable and messageCount never scan docs', () => {
+  const s = seeded();
+  assert.deepEqual(s.taggable(2).map(r => [r.key, r.messages, r.chars]), [
+    [A, 2, 'how do we deploy the connector?'.length + 'Run deploy-local.sh, then reload.'.length],
+    [B, 30, Array.from({ length: 30 }, (_, i) => `laser frame ${i} deployed`.length).reduce((a, b) => a + b, 0)],
+  ], 'comments are not messages; C has 1 message');
+  assert.equal(s.messageCount(B), 30);
+  assert.equal(s.messageCount('agent:main:dashboard:none'), 0);
+  // A delta adds to the counts; a full write replaces them.
+  s.writeDocs(A, [{ messageId: 'a3', kind: 'message', role: 'user', ts: 12, text: 'and then?' }], { full: false, sessionId: 's', stamp: 2, now });
+  assert.equal(s.messageCount(A), 3);
+  s.writeDocs(A, [{ messageId: 'a1', kind: 'message', role: 'user', ts: 10, text: 'hi' }], { full: true, sessionId: 's', stamp: 3, now });
+  assert.deepEqual({ ...s.taggable(1).find(r => r.key === A) }, { key: A, title: 'Connector deploy notes', stamp: 1, messages: 1, chars: 2 });
+  // The tagger's queries plan on chats alone (no docs scan): what made its sweep stall the event loop.
+  for (const sql of ['SELECT key, title, stamp, messages, chars FROM chats WHERE messages >= ? ORDER BY key', 'SELECT messages FROM chats WHERE key = ?']) {
+    const plan = s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(1).map(r => r.detail).join(' | ');
+    assert.ok(!/docs/.test(plan), plan);
+  }
+});
+
+test('an index made before the per-chat counts gets the columns, backfilled once', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cc-search-')), 'search.db');
+  const s = new SearchStore(file);
+  s.upsertChat({ key: A, title: 'x', stamp: 1 });
+  s.writeDocs(A, [
+    { messageId: 'a1', kind: 'message', role: 'user', ts: 10, text: 'abc' },
+    { messageId: 'a2', kind: 'message', role: 'assistant', ts: 11, text: 'de' },
+    { messageId: 'a2', kind: 'comment', role: 'user', ts: 12, text: 'not a message' },
+  ], { full: true, sessionId: 's', stamp: 1, now });
+  s.db.exec('ALTER TABLE chats DROP COLUMN messages; ALTER TABLE chats DROP COLUMN chars'); // the 0.4.x shape
+  s.close();
+  const again = new SearchStore(file);
+  assert.equal(again.messageCount(A), 2);
+  assert.equal(again.taggable(1)[0].chars, 5);
+  assert.equal(again.search({ q: 'abc' }).results.length, 1, 'documents kept: no reindex');
+  again.close();
+});
