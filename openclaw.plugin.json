@@ -13,7 +13,11 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": true,
-    "properties": {},
+    "properties": {
+      "handoff": {
+        "description": "Per-agent scope for the handoff tool: { \"allow\": { \"<agentId>\": [\"*\" | \"HANDOFF_NAME\" | \"HANDOFF_PREFIX_*\"] } }. Without allow, every agent the tool policy gives handoff opens any HANDOFF_* entry; with allow, an agent opens only what its list matches and an unlisted agent opens nothing. Validated by the connector, not here, so a mistake can't stop the gateway: a malformed value makes handoff refuse every request, logs an error at plugin start, and shows as INVALID in openclaw clawchats status."
+      }
+    },
     "required": []
   }
 }
