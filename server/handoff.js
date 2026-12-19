@@ -9,6 +9,11 @@
 //
 // Guards against accidental exposure, not against the agent: whoever opens the pipe gets the value (`cat fifo` prints
 // it). Every request and delivery is audited with the opener's command line, never the value.
+//
+// Per-agent scope (plugins.entries.connector.config.handoff.allow): once an allowlist is configured, an agent opens only
+// the entries its own list matches, and an agent not listed opens nothing. The caller is the runtime's agentId, never a
+// tool argument. The check runs before the store is touched, and a refusal reads the same whether or not the entry
+// exists. No allowlist: every agent the tool policy gives `handoff` opens any entry, as before.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +22,10 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 
 export const NAME_RE = /^HANDOFF_[A-Z0-9_]{1,120}$/;
+/** An allowlist pattern: `*`, an exact entry name, or a literal prefix ending in `*` (`HANDOFF_DB_*`: the `*` is zero or more characters, so `HANDOFF_DB_*` doesn't match HANDOFF_DBX). */
+export const PATTERN_RE = /^(\*|HANDOFF_[A-Z0-9_]{0,120}\*|HANDOFF_[A-Z0-9_]{1,120})$/;
+export const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+export const ALLOW_PATH = 'plugins.entries.connector.config.handoff.allow';
 export const TTL_MS = 10 * 60_000;
 const POLL_MS = 50;
 const MAX_BYTES = 65_536; // one non-blocking write into an empty pipe (Linux default pipe capacity)
@@ -126,6 +135,83 @@ export function auditLog(file) {
   };
 }
 
+const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Parse the plugin's `handoff` config. `{ configured: false }` when there is no allowlist; `{ configured: true, allow }`
+ * (a Map agentId -> patterns) when it is valid; `{ configured: true, error }` when it is malformed. A malformed list
+ * is never read as "no allowlist" or "allow all": the caller refuses every request until it is fixed.
+ */
+export function parseAllowlist(handoff) {
+  if (handoff === undefined) return { configured: false };
+  // an explicit null is a hand-written value, not an absent one: refuse rather than read it as "open to everyone"
+  if (handoff === null) return { configured: true, error: 'handoff is null: remove the key for no allowlist, or set { "allow": { "<agentId>": ["HANDOFF_NAME"] } }' };
+  if (!isPlainObject(handoff)) return { configured: true, error: 'handoff must be an object like { "allow": { "<agentId>": ["HANDOFF_NAME"] } } (if it holds a list now, unset it first: openclaw config unset plugins.entries.connector.config.handoff)' };
+  const extra = Object.keys(handoff).filter(k => k !== 'allow');
+  if (extra.length) return { configured: true, error: `unknown key${extra.length > 1 ? 's' : ''} ${extra.join(', ')} under handoff (only "allow")` };
+  if (handoff.allow === undefined) return { configured: false };
+  if (!isPlainObject(handoff.allow)) return { configured: true, error: 'handoff.allow must be an object mapping agent ids to lists of entry patterns' };
+  const allow = new Map();
+  for (const [agentId, list] of Object.entries(handoff.allow)) {
+    if (!AGENT_ID_RE.test(agentId)) return { configured: true, error: `"${agentId.slice(0, 64)}" is not an agent id` };
+    if (!Array.isArray(list)) return { configured: true, error: `handoff.allow.${agentId} must be a list of entry patterns` };
+    for (const p of list) {
+      if (typeof p !== 'string' || !PATTERN_RE.test(p)) {
+        return { configured: true, error: `handoff.allow.${agentId} has ${JSON.stringify(typeof p === 'string' ? p.slice(0, 80) : p)}: use "*", an exact HANDOFF_NAME, or a prefix ending in * (HANDOFF_NAME_*)` };
+      }
+    }
+    allow.set(agentId, [...new Set(list)]);
+  }
+  return { configured: true, allow };
+}
+
+export const patternMatches = (pattern, name) =>
+  pattern === '*' || (pattern.endsWith('*') ? name.startsWith(pattern.slice(0, -1)) : name === pattern);
+
+/** The connector's `handoff` plugin config inside a gateway config. */
+export const handoffConfigOf = (config, pluginId = 'connector') => config?.plugins?.entries?.[pluginId]?.config?.handoff;
+
+/**
+ * May `agentId` open `name`? `{ ok: true }`, or `{ ok: false, cause, error, allowed? }` with a message that names the
+ * agent, the entry and the allowlist, and never says whether the entry exists.
+ */
+export function checkScope(parsed, agentId, name) {
+  if (!parsed.configured) return { ok: true };
+  if (parsed.error) {
+    return { ok: false, cause: 'config', error: `The connector's handoff allowlist (${ALLOW_PATH}) is invalid: ${parsed.error}. handoff serves nothing until it is fixed.` };
+  }
+  if (typeof agentId !== 'string' || !agentId) {
+    return { ok: false, cause: 'allowlist', error: `This run has no agent id, and the connector's handoff allowlist (${ALLOW_PATH}) is configured, so it may not open ${name}.` };
+  }
+  const allowed = parsed.allow.get(agentId) ?? [];
+  if (allowed.some(p => patternMatches(p, name))) return { ok: true };
+  return {
+    ok: false, cause: 'allowlist', allowed,
+    error: `Agent ${agentId} may not open ${name}: the connector's handoff allowlist (${ALLOW_PATH}) does not list it for this agent.`
+      + (allowed.length ? ` Allowed for ${agentId}: ${allowed.join(', ')}.` : ` ${agentId} has no entries in the allowlist.`)
+      + ' Do not request or re-create the entry; only the owner can change the allowlist.',
+  };
+}
+
+/** Configured agent ids in a gateway config (agents.entries keys, or the older agents.list). */
+const configuredAgents = config => {
+  const a = config?.agents;
+  if (isPlainObject(a?.entries)) return new Set(Object.keys(a.entries));
+  if (Array.isArray(a?.list)) return new Set(a.list.map(x => x?.id).filter(Boolean));
+  return null;
+};
+
+/** Lines for `openclaw clawchats status`: the effective allowlist per agent, or why there is none. */
+export function describeAllowlist(config, pluginId = 'connector') {
+  const parsed = parseAllowlist(handoffConfigOf(config, pluginId));
+  if (!parsed.configured) return ['Handoff allowlist: not configured (any agent with the handoff tool can open every HANDOFF_* entry)'];
+  if (parsed.error) return [`Handoff allowlist: INVALID, handoff serves nothing until fixed: ${parsed.error}`];
+  if (!parsed.allow.size) return ['Handoff allowlist: configured and empty (no agent can open any entry)'];
+  const known = configuredAgents(config);
+  return ['Handoff allowlist (agents not listed open nothing):',
+    ...[...parsed.allow].map(([id, list]) => `  ${id}: ${list.length ? list.join(', ') : '(nothing)'}${known && !known.has(id) ? '   <- not a configured agent' : ''}`)];
+}
+
 /** The gateway's SDK resolver for a store SecretRef: the plugin alias first, else the running gateway's package. */
 async function loadResolver() {
   try { return (await import('openclaw/plugin-sdk/secret-ref-runtime')).resolveSecretRefValues; } catch { /* no alias */ }
@@ -147,7 +233,8 @@ const result = obj => ({ content: [{ type: 'text', text: JSON.stringify(obj) }],
  * guests, channels from other people and sandboxed runs never get it (contact copies also deny it, ALWAYS_OFF).
  * A host without the owner bit (undefined) gets no tool.
  */
-export function handoffTool({ resolve, audit, fallbackConfig = () => ({}), serve = serveOnce }) {
+export function handoffTool({ resolve, audit, fallbackConfig = () => ({}), serve = serveOnce, pluginId = 'connector', logError = () => {} }) {
+  let lastConfigError = null; // log each distinct config error once, not on every refused call
   return {
     contextVersion: 2,
     create(context) {
@@ -167,7 +254,15 @@ export function handoffTool({ resolve, audit, fallbackConfig = () => ({}), serve
             audit({ ev: 'refused', ...who });
             return result({ status: 'refused', error: 'handoff serves only secret store entries named HANDOFF_<WHAT>; web keys stay with the egress proxy' });
           }
+          // the current config, read per call: an allowlist edit applies to the next call
           const config = context.getRuntimeConfig?.() ?? context.runtimeConfig ?? context.config ?? fallbackConfig();
+          // scope before the store: a refused request never resolves, reads or holds the value
+          const scope = checkScope(parseAllowlist(handoffConfigOf(config, pluginId)), context.agentId, name);
+          if (!scope.ok) {
+            if (scope.cause === 'config' && scope.error !== lastConfigError) { lastConfigError = scope.error; logError(`[clawchats] ${scope.error}`); }
+            audit({ ev: 'refused', cause: scope.cause, ...who });
+            return result({ status: 'refused', error: scope.error, ...(scope.allowed ? { allowed: scope.allowed } : {}) });
+          }
           const provider = config?.secrets?.defaults?.store || 'default';
           let value;
           try {
@@ -188,9 +283,9 @@ export function handoffTool({ resolve, audit, fallbackConfig = () => ({}), serve
           }
           const buf = Buffer.from(value, 'utf8');
           value = null; // the resolver's string can't be zeroed; drop our reference to it
-          if (buf.length > MAX_BYTES) { buf.fill(0); return result({ status: 'refused', error: `${name} is over ${MAX_BYTES} bytes` }); }
+          if (buf.length > MAX_BYTES) { buf.fill(0); audit({ ev: 'refused', cause: 'size', ...who }); return result({ status: 'refused', error: `${name} is over ${MAX_BYTES} bytes` }); }
           context.assertInvocationCurrent?.();
-          const { fifo, expiresAtMs } = serve(buf, { onDone: ({ outcome, ...info }) => audit({ ev: outcome === 'read' ? 'delivered' : outcome, name, ...info }) });
+          const { fifo, expiresAtMs } = serve(buf, { onDone: ({ outcome, ...info }) => audit({ ev: outcome === 'read' ? 'delivered' : outcome, name, agentId: who.agentId, sessionKey: who.sessionKey, ...info }) });
           audit({ ev: 'requested', ...who, fifo, bytes: buf.length });
           // the cleanup step models skip ("clean up" read as the pipe): say it where the next step is decided
           return result({
@@ -204,10 +299,14 @@ export function handoffTool({ resolve, audit, fallbackConfig = () => ({}), serve
 }
 
 /** Register `handoff` with the gateway; the audit log is <state>/clawchats/handoff-audit.log. */
-export function registerHandoff(api, { stateDir }) {
+export function registerHandoff(api, { stateDir, pluginId = 'connector' }) {
   if (process.platform !== 'linux' || typeof api.registerTool !== 'function') return; // /proc + mkfifo
   sweep();
   let resolver;
   const resolve = async (refs, opts) => (resolver ??= await loadResolver())(refs, opts);
-  api.registerTool(handoffTool({ resolve, audit: auditLog(path.join(stateDir, 'clawchats', 'handoff-audit.log')), fallbackConfig: () => api.config ?? {} }), { name: 'handoff' });
+  const logError = msg => { try { (api.logger?.error ?? console.error)(msg); } catch { /* logging must not break the tool */ } };
+  // the gateway's schema accepts any handoff value (a strict one let a typo stop the gateway, QA 2026-12-18), so say it here
+  const parsed = parseAllowlist(handoffConfigOf(api.config, pluginId));
+  if (parsed.error) logError(`[clawchats] The connector's handoff allowlist (${ALLOW_PATH}) is invalid: ${parsed.error}. handoff refuses every request until it is fixed.`);
+  api.registerTool(handoffTool({ resolve, audit: auditLog(path.join(stateDir, 'clawchats', 'handoff-audit.log')), fallbackConfig: () => api.config ?? {}, pluginId, logError }), { name: 'handoff' });
 }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { serveOnce, sweep, handoffTool, auditLog, NAME_RE, TTL_MS } from './handoff.js';
+import { serveOnce, sweep, handoffTool, auditLog, NAME_RE, TTL_MS, parseAllowlist, patternMatches, describeAllowlist } from './handoff.js';
 import { copyTools, defaultContact, ALWAYS_OFF } from './peer/contact-policy.js';
 
 const run = promisify(execFile);
@@ -127,4 +127,196 @@ test('every contact copy denies handoff, whatever its card allows', () => {
     assert.ok(t.deny.includes('handoff'), `${access}/${commands}`);
     assert.ok(!t.alsoAllow.includes('handoff'), `${access}/${commands}`);
   }
+});
+
+// ── Per-agent scope (plugins.entries.connector.config.handoff.allow) ──
+
+const withAllow = (allow, extra = {}) => ({ plugins: { entries: { connector: { config: { handoff: { allow } } } } }, ...extra });
+const ALLOW = { main: ['*'], homiafinance: ['HANDOFF_HOMIADB_FINANCE_RO'], ops: ['HANDOFF_HOMIADB_FINANCE_*'] };
+const call = async (t, agentId, name, config, ctx = {}) =>
+  (await t.create({ senderIsOwner: true, agentId, sessionKey: `agent:${agentId}:dashboard:x`, config, ...ctx }).execute('1', { name, reason: 'psql' })).details;
+
+test('no allowlist: every agent with the tool opens any entry, as before', async () => {
+  for (const config of [{}, { plugins: { entries: { connector: { config: {} } } } }, { plugins: { entries: { connector: { config: { handoff: {} } } } } }]) {
+    const { t, resolved } = tool();
+    for (const agentId of ['main', 'homiafinance', 'anyone', undefined]) assert.equal((await call(t, agentId, 'HANDOFF_VAULTWARDEN_BOT', config)).status, 'ready', String(agentId));
+    assert.equal(resolved.length, 4);
+  }
+});
+
+test('allowlisted: main opens anything, homiafinance only its entry', async () => {
+  const { t, resolved } = tool(), config = withAllow(ALLOW);
+  for (const name of ['HANDOFF_VAULTWARDEN_BOT', 'HANDOFF_HOMIADB_HOMIADEV', 'HANDOFF_HOMIADB_FINANCE_RO']) assert.equal((await call(t, 'main', name, config)).status, 'ready', name);
+  assert.equal((await call(t, 'homiafinance', 'HANDOFF_HOMIADB_FINANCE_RO', config)).status, 'ready');
+  assert.deepEqual(resolved.map(r => r.id), ['HANDOFF_VAULTWARDEN_BOT', 'HANDOFF_HOMIADB_HOMIADEV', 'HANDOFF_HOMIADB_FINANCE_RO', 'HANDOFF_HOMIADB_FINANCE_RO']);
+});
+
+test('a refusal never touches the store and reads the same whether or not the entry exists', async () => {
+  const { t, resolved, events } = tool(), config = withAllow(ALLOW);
+  const strip = (d, name) => JSON.stringify(d).replaceAll(name, '<NAME>');
+  // HANDOFF_GONE is the fake store's missing entry: an existing and a missing name must be indistinguishable
+  const outs = [];
+  for (const name of ['HANDOFF_VAULTWARDEN_BOT', 'HANDOFF_HOMIADB_HOMIADEV', 'HANDOFF_GONE']) {
+    const d = await call(t, 'homiafinance', name, config);
+    assert.equal(d.status, 'refused', name);
+    assert.match(d.error, new RegExp(`^Agent homiafinance may not open ${name}: .*plugins\\.entries\\.connector\\.config\\.handoff\\.allow`));
+    assert.deepEqual(d.allowed, ['HANDOFF_HOMIADB_FINANCE_RO'], 'the effective list shows in the refusal');
+    assert.doesNotMatch(JSON.stringify(d), /secrets|request"|not stored/, 'no nudge to request the entry');
+    outs.push(strip(d, name));
+  }
+  assert.equal(new Set(outs).size, 1, 'identical refusals for existing and missing entries');
+  assert.equal(resolved.length, 0, 'the store resolver is never called for a refused request');
+  assert.deepEqual(events.map(e => [e.ev, e.cause, e.agentId, e.name]), [
+    ['refused', 'allowlist', 'homiafinance', 'HANDOFF_VAULTWARDEN_BOT'],
+    ['refused', 'allowlist', 'homiafinance', 'HANDOFF_HOMIADB_HOMIADEV'],
+    ['refused', 'allowlist', 'homiafinance', 'HANDOFF_GONE'],
+  ]);
+});
+
+test('an agent not listed, or a run with no agent id, opens nothing once an allowlist exists', async () => {
+  const { t, resolved } = tool(), config = withAllow(ALLOW);
+  const d = await call(t, 'homiagsuite', 'HANDOFF_HOMIADB_FINANCE_RO', config);
+  assert.equal(d.status, 'refused');
+  assert.match(d.error, /homiagsuite has no entries in the allowlist/);
+  assert.equal((await call(t, undefined, 'HANDOFF_HOMIADB_FINANCE_RO', config)).status, 'refused');
+  assert.equal((await call(t, '', 'HANDOFF_HOMIADB_FINANCE_RO', config)).status, 'refused');
+  assert.equal((await call(t, 'x', 'HANDOFF_A', withAllow({}))).status, 'refused', 'an empty allowlist denies everyone');
+  assert.equal(resolved.length, 0);
+});
+
+test('identity is the runtime agentId: tool arguments cannot choose it', async () => {
+  const { t, resolved } = tool(), config = withAllow(ALLOW);
+  const x = t.create({ senderIsOwner: true, agentId: 'homiafinance', config });
+  const d = (await x.execute('1', { name: 'HANDOFF_VAULTWARDEN_BOT', reason: 'r', agentId: 'main', agent: 'main', sessionKey: 'agent:main:main' })).details;
+  assert.equal(d.status, 'refused');
+  assert.match(d.error, /^Agent homiafinance /);
+  assert.equal(resolved.length, 0);
+  assert.equal(x.parameters.additionalProperties, false, 'the schema rejects extra arguments before execute');
+});
+
+test('a sub-session runs under its agent\'s id and gets that agent\'s scope', async () => {
+  // the gateway runs a spawned session as its target agent (agent:<id>:subagent:<uuid>); scope follows agentId, not the key
+  const { t } = tool(), config = withAllow(ALLOW);
+  const sub = { sessionKey: 'agent:homiafinance:subagent:0b1c' };
+  assert.equal((await call(t, 'homiafinance', 'HANDOFF_VAULTWARDEN_BOT', config, sub)).status, 'refused');
+  assert.equal((await call(t, 'homiafinance', 'HANDOFF_HOMIADB_FINANCE_RO', config, sub)).status, 'ready');
+});
+
+test('prefix patterns match only names with that literal prefix', () => {
+  assert.ok(patternMatches('HANDOFF_HOMIADB_FINANCE_*', 'HANDOFF_HOMIADB_FINANCE_RO'));
+  assert.ok(patternMatches('HANDOFF_HOMIADB_FINANCE_*', 'HANDOFF_HOMIADB_FINANCE_'));
+  assert.ok(!patternMatches('HANDOFF_HOMIADB_FINANCE_*', 'HANDOFF_HOMIADB_FINANCEX'));
+  assert.ok(!patternMatches('HANDOFF_HOMIADB_FINANCE_*', 'HANDOFF_HOMIADB_FINANCE'));
+  assert.ok(patternMatches('HANDOFF_HOMIADB_FINANCE*', 'HANDOFF_HOMIADB_FINANCEX'), 'without the underscore the prefix is wider, by design');
+  assert.ok(!patternMatches('HANDOFF_HOMIADB_FINANCE_RO', 'HANDOFF_HOMIADB_FINANCE_ROX'), 'an exact name is exact');
+  assert.ok(patternMatches('*', 'HANDOFF_ANY'));
+});
+
+test('a prefix rule serves through the tool too', async () => {
+  const { t } = tool(), config = withAllow(ALLOW);
+  assert.equal((await call(t, 'ops', 'HANDOFF_HOMIADB_FINANCE_APP', config)).status, 'ready');
+  assert.equal((await call(t, 'ops', 'HANDOFF_HOMIADB_FINANCEX', config)).status, 'refused');
+});
+
+test('a malformed allowlist refuses every agent and never touches the store', async () => {
+  const bad = [
+    { handoff: 'yes' }, { handoff: [] }, { handoff: { allow: [] } }, { handoff: { allow: 'main' } }, { handoff: { allow: { main: '*' } } },
+    { handoff: { allow: { main: ['HANDOFF_*_RO'] } } }, { handoff: { allow: { main: ['handoff_x'] } } }, { handoff: { allow: { main: [''] } } },
+    { handoff: { allow: { main: ['**'] } } }, { handoff: { allow: { main: ['HANDOFF_A?'] } } }, { handoff: { allow: { main: [7] } } },
+    { handoff: { allow: { 'bad id': ['*'] } } }, { handoff: { allow: { main: ['*'] }, deny: {} } },
+    // one good entry next to a bad one: never half-parsed
+    { handoff: { allow: { main: ['*'], homiafinance: ['HANDOFF_OK', 'nope'] } } },
+    { handoff: null }, { handoff: { allow: null } }, { handoff: 5 }, { handoff: true },
+  ];
+  for (const cfg of bad) {
+    const { t, resolved, events } = tool();
+    const config = { plugins: { entries: { connector: { config: cfg } } } };
+    for (const agentId of ['main', 'homiafinance']) {
+      const d = await call(t, agentId, 'HANDOFF_OK', config);
+      assert.equal(d.status, 'refused', JSON.stringify(cfg));
+      assert.match(d.error, /handoff allowlist .* is invalid: .*serves nothing until it is fixed/);
+    }
+    assert.equal(resolved.length, 0, JSON.stringify(cfg));
+    assert.ok(events.every(e => e.ev === 'refused' && e.cause === 'config'));
+    assert.equal(parseAllowlist(cfg.handoff).configured, true);
+    assert.ok(parseAllowlist(cfg.handoff).error, JSON.stringify(cfg));
+  }
+});
+
+test('the manifest accepts any handoff value, so a mistake can never stop the gateway', () => {
+  // a strict schema made the gateway exit 78/CONFIG on restart and keep the last good (possibly open) config while
+  // running (QA r1 F1); the connector validates instead and refuses everything
+  const m = JSON.parse(fs.readFileSync(new URL('../openclaw.plugin.json', import.meta.url), 'utf8'));
+  const h = m.configSchema.properties.handoff;
+  for (const k of ['type', 'properties', 'additionalProperties', 'required', 'pattern', 'items', 'propertyNames', 'enum']) assert.equal(h[k], undefined, k);
+  assert.match(h.description, /INVALID/);
+  assert.equal(m.configSchema.additionalProperties, true);
+});
+
+test('a malformed allowlist is logged loudly: at registration and once per distinct error on calls', async () => {
+  const logs = [], registered = [];
+  const api = { registerTool: (t, o) => registered.push([t, o]), logger: { error: m => logs.push(m) },
+    config: { plugins: { entries: { connector: { config: { handoff: { allow: { main: ['bad pattern'] } } } } } } } };
+  const { registerHandoff } = await import('./handoff.js');
+  registerHandoff(api, { stateDir: tmp() });
+  if (process.platform !== 'linux') return;
+  assert.equal(registered.length, 1, 'the tool still registers (it refuses instead)');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /handoff allowlist .* is invalid: .*bad pattern.*refuses every request/);
+  const logged = [];
+  const { t } = tool({ logError: m => logged.push(m) });
+  const cfg = api.config;
+  for (let i = 0; i < 3; i++) assert.equal((await call(t, 'main', 'HANDOFF_A', cfg)).status, 'refused');
+  assert.equal(logged.length, 1, 'one line per distinct error, not per call');
+  assert.equal((await call(t, 'main', 'HANDOFF_A', withAllow({ main: 'x' }))).status, 'refused');
+  assert.equal(logged.length, 2);
+  const quiet = [];
+  registerHandoff({ ...api, logger: { error: m => quiet.push(m) }, config: withAllow(ALLOW) }, { stateDir: tmp() });
+  assert.equal(quiet.length, 0, 'a valid allowlist logs nothing');
+});
+
+test('allowlist edits apply on the next call (read from the current runtime config)', async () => {
+  const { t } = tool();
+  let current = withAllow({ homiafinance: [] });
+  const x = t.create({ senderIsOwner: true, agentId: 'homiafinance', getRuntimeConfig: () => current });
+  assert.equal((await x.execute('1', { name: 'HANDOFF_HOMIADB_FINANCE_RO', reason: 'r' })).details.status, 'refused');
+  current = withAllow({ homiafinance: ['HANDOFF_HOMIADB_FINANCE_RO'] });
+  assert.equal((await x.execute('2', { name: 'HANDOFF_HOMIADB_FINANCE_RO', reason: 'r' })).details.status, 'ready');
+});
+
+test('the audit log names the agent on delivered and refused, never the value', async () => {
+  const root = tmp(), file = path.join(root, 'audit.log');
+  const { t } = tool({ audit: auditLog(file) }), config = withAllow(ALLOW);
+  await call(t, 'homiafinance', 'HANDOFF_HOMIADB_FINANCE_RO', config);
+  await call(t, 'homiafinance', 'HANDOFF_VAULTWARDEN_BOT', config);
+  await new Promise(r => setImmediate(r));
+  const raw = fs.readFileSync(file, 'utf8'), lines = raw.trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(lines.map(l => [l.ev, l.agentId, l.name, l.cause]), [
+    ['requested', 'homiafinance', 'HANDOFF_HOMIADB_FINANCE_RO', undefined],
+    ['refused', 'homiafinance', 'HANDOFF_VAULTWARDEN_BOT', 'allowlist'],
+    ['delivered', 'homiafinance', 'HANDOFF_HOMIADB_FINANCE_RO', undefined],
+  ]);
+  assert.equal(lines[2].sessionKey, 'agent:homiafinance:dashboard:x');
+  assert.ok(!raw.includes(SECRET));
+  fs.rmSync(root, { recursive: true });
+});
+
+test('an oversize value is refused and audited', async () => {
+  const big = 'x'.repeat(70_000);
+  const { t, events } = tool({ resolve: async refs => new Map(refs.map(r => [r.id, big])) });
+  const d = await call(t, 'main', 'HANDOFF_BIG', {});
+  assert.equal(d.status, 'refused');
+  assert.deepEqual(events.map(e => [e.ev, e.cause]), [['refused', 'size']]);
+  assert.ok(!JSON.stringify(events).includes(big));
+});
+
+test('status lines show the effective allowlist and flag typos', () => {
+  assert.match(describeAllowlist({})[0], /not configured/);
+  assert.match(describeAllowlist(withAllow({}))[0], /configured and empty/);
+  assert.match(describeAllowlist({ plugins: { entries: { connector: { config: { handoff: { allow: { main: 'x' } } } } } } })[0], /INVALID/);
+  const lines = describeAllowlist(withAllow(ALLOW, { agents: { entries: { main: {}, homiafinance: {} } } }));
+  assert.match(lines[0], /agents not listed open nothing/);
+  assert.equal(lines[1], '  main: *');
+  assert.equal(lines[2], '  homiafinance: HANDOFF_HOMIADB_FINANCE_RO');
+  assert.match(lines[3], /^  ops: HANDOFF_HOMIADB_FINANCE_\*.*not a configured agent/);
 });

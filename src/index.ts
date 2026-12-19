@@ -18,7 +18,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
 // @ts-expect-error server/ is plain JS without type declarations; imported statically because tools register in register()
-import { registerHandoff as registerHandoffJs } from '../server/handoff.js';
+import { registerHandoff as registerHandoffJs, describeAllowlist } from '../server/handoff.js';
 // @ts-expect-error server/ is plain JS without type declarations; the tool registers in register()
 import { registerChatLink as registerChatLinkJs } from '../server/chat-link.js';
 // @ts-expect-error server/ is plain JS without type declarations; the hook registers in register()
@@ -240,6 +240,8 @@ interface PluginServiceContext {
 }
 
 interface PluginCliContext {
+  /** The gateway config as OpenClaw loaded it ($include resolved, JSON5 comments allowed). */
+  config?: unknown;
   program: {
     command: (name: string) => {
       description: (desc: string) => CliCommand;
@@ -1579,7 +1581,28 @@ async function handleImportDates(): Promise<void> {
   }
 }
 
-async function handleStatus(): Promise<void> {
+async function handleStatus(loadedConfig?: unknown): Promise<void> {
+  await handleServiceStatus();
+  printHandoffStatus(loadedConfig);
+}
+
+/**
+ * The handoff allowlist as the gateway config says it, so a misconfiguration shows without reading code. Uses the config
+ * OpenClaw loaded for this CLI run ($include and JSON5 resolved, as handoff sees it); reading openclaw.json raw said
+ * "not configured" for an included allowlist (QA r2). Raw file only when the host passes no config.
+ */
+function printHandoffStatus(loadedConfig?: unknown): void {
+  let oc: unknown = loadedConfig;
+  if (!oc || typeof oc !== 'object') {
+    try { oc = JSON.parse(fs.readFileSync(gatewayConfigPath(), 'utf8')); } catch {
+      console.log('Handoff allowlist: unknown (could not read the gateway config)');
+      return;
+    }
+  }
+  for (const line of (describeAllowlist as (c: unknown, id: string) => string[])(oc, PLUGIN_ID)) console.log(line);
+}
+
+async function handleServiceStatus(): Promise<void> {
   // CLI runs in a separate process — module-level vars are null here.
   // Query the live service via the health endpoint instead.
   const configured = loadConfig() !== null;
@@ -1757,7 +1780,7 @@ const plugin: OpenClawPluginDefinition = {
 
       cmd.command('status')
         .description('Show ClawChats connection status')
-        .action(() => handleStatus());
+        .action(() => handleStatus(ctx.config));
 
       cmd.command('setup-totp')
         .description('Generate TOTP QR code for agent-driven 2FA setup (run after setup --skip-totp)')
@@ -1808,7 +1831,7 @@ const plugin: OpenClawPluginDefinition = {
     });
 
     // `handoff` agent tool: a HANDOFF_* secret piped once into a local command (owner turns only)
-    (registerHandoffJs as (a: PluginApi, o: { stateDir: string }) => void)(api, { stateDir: stateRoot() });
+    (registerHandoffJs as (a: PluginApi, o: { stateDir: string; pluginId: string }) => void)(api, { stateDir: stateRoot(), pluginId: PLUGIN_ID });
 
     // `clawchats_link` agent tool: a link that opens a chat in ClawChats (server/chat-link.js)
     (registerChatLinkJs as (a: PluginApi, get: () => unknown) => void)(api, () => app?.chatLinks ?? null);
