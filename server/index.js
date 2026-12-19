@@ -355,6 +355,17 @@ export function createApp(config = {}) {
       if (method === 'DELETE' && urlPath === '/api/extras/shares/storage') return shares.handleForgetStorage(req, res);
       if (method === 'POST' && urlPath === '/api/extras/shares') return await shares.handleCreate(req, res);
       if ((p = matchRoute(method, urlPath, 'DELETE /api/extras/shares/:id'))) return await shares.handleRevoke(req, res, p.id);
+      // Muted chats (thread_extras kind `muted`; session-lens.js sets `muted` on every row and broadcasts changes).
+      if (method === 'GET' && urlPath === '/api/extras/muted') return send(res, 200, { keys: [...gatewayClient.lens.muted] });
+      if ((p = matchRoute(method, urlPath, 'PUT /api/extras/muted/:key'))) {
+        if (!(await gatewayClient.lens.isLiveChat(p.key))) return sendError(res, 404, `Not a chat: ${p.key}`);
+        gatewayClient.lens.setMuted(p.key, true);
+        return send(res, 200, { ok: true, muted: true });
+      }
+      if ((p = matchRoute(method, urlPath, 'DELETE /api/extras/muted/:key'))) {
+        gatewayClient.lens.setMuted(p.key, false);
+        return send(res, 200, { ok: true, muted: false });
+      }
       if (method === 'GET' && urlPath === '/api/extras/bookmarks') return send(res, 200, { bookmarks: extras.listBookmarks() });
       if (method === 'POST' && urlPath === '/api/extras/bookmarks') {
         const bookmark = extras.addBookmark(uuid(), await parseBody(req));

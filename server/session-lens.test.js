@@ -31,7 +31,7 @@ test('visible change is trimmed; catalog events pass', () => {
   const { l } = lens();
   const f = l.sessionsChanged({ sessionKey: CHAT, reason: 'patch', ts: 5, label: 'Hi', category: 'Default', participants: [1, 2], swarm: {}, session: { key: CHAT, label: 'Hi', facets: {}, thinkingOptions: [] } });
   // label is only inside session (sent once); category isn't there, so it stays at the top.
-  assert.deepEqual(f.payload, { sessionKey: CHAT, reason: 'patch', ts: 5, category: 'Default', session: { key: CHAT, label: 'Hi' } });
+  assert.deepEqual(f.payload, { sessionKey: CHAT, reason: 'patch', ts: 5, category: 'Default', session: { key: CHAT, label: 'Hi', muted: false } });
   assert.equal(l.sessionsChanged({ sessionKey: DISCORD, reason: 'send', channel: 'discord' }), null);
   assert.deepEqual(l.sessionsChanged({ reason: 'groups', ts: 1 }).payload, { reason: 'groups', ts: 1 });
 });
@@ -85,7 +85,7 @@ test('search results are limited to visible sessions', () => {
   l.outbound(JSON.stringify({ type: 'req', id: 'q', method: 'sessions.search', params: { query: 'x' } }));
   const res = l.response({ type: 'res', id: 'q', ok: true, payload: { results: [{ sessionKey: CHAT }, { sessionKey: DISCORD }], sessions: [{ key: CHAT }, { key: DISCORD }] } });
   assert.deepEqual(res.payload.results, [{ sessionKey: CHAT }]);
-  assert.deepEqual(res.payload.sessions, [{ key: CHAT }]);
+  assert.deepEqual(res.payload.sessions, [{ key: CHAT, muted: false }]);
 });
 
 test('group rename/delete move project styles only on success', () => {
@@ -253,7 +253,7 @@ test('spawned children of a visible chat are visible, nested via ccParentKey', (
   l.observe(CHAT, { key: CHAT, kind: 'direct', createdVia: 'operator', parentSessionKey: 'agent:main:main', spawnDepth: 0 });
   // hidden run (subagent key)
   const f = l.sessionsChanged({ sessionKey: RUN, reason: 'create', session: { key: RUN, kind: 'direct', spawnedBy: CHAT, parentSessionKey: CHAT, spawnDepth: 1, label: 'Review', facets: {} } });
-  assert.deepEqual(f.payload.session, { key: RUN, kind: 'direct', label: 'Review', ccParentKey: CHAT });
+  assert.deepEqual(f.payload.session, { key: RUN, kind: 'direct', label: 'Review', ccParentKey: CHAT, muted: false });
   // later partial events keep the link
   assert.equal(l.sessionsChanged({ sessionKey: RUN, phase: 'message', ts: 2 }).payload.ccParentKey, CHAT);
   assert.ok(l.forwardsRunEvent(RUN));
@@ -289,8 +289,8 @@ test('list responses keep children whose parent is listed later on the page', ()
     { key: 'agent:main:subagent:other', kind: 'direct', spawnedBy: 'agent:main:main', spawnDepth: 1 },
   ] } });
   assert.deepEqual(res.payload.sessions, [
-    { key: RUN, kind: 'direct', label: 'r', runtimeMs: 5, startedAt: 1, ccParentKey: CHAT },
-    { key: CHAT, kind: 'direct', label: 'c' },
+    { key: RUN, kind: 'direct', label: 'r', runtimeMs: 5, startedAt: 1, ccParentKey: CHAT, muted: false },
+    { key: CHAT, kind: 'direct', label: 'c', muted: false },
   ]);
 });
 
@@ -410,4 +410,71 @@ test('sessions.changed: a row field repeated under `session` is sent once; the b
 
 test('trimRow keeps hasAutomation (complete/delete confirms name the chat\'s automations)', () => {
   assert.deepEqual(trimRow({ key: 'k', hasAutomation: true, participants: [] }), { key: 'k', hasAutomation: true });
+});
+
+// ── Muted chats ──────────────────────────────────────────────────────
+
+function mutedStore() {
+  const rows = new Map(); // key -> data
+  return {
+    rows,
+    listThreadExtraKeys: kind => (kind === 'muted' ? [...rows.keys()] : []),
+    setThreadExtra: (k, kind, data) => { if (kind === 'muted') rows.set(k, data); },
+    deleteThreadExtra: (k, kind) => kind === 'muted' && rows.delete(k),
+    deleteThreadExtras: k => rows.delete(k),
+    pruneThreadExtras: live => { let n = 0; for (const k of [...rows.keys()]) if (!live.has(k)) { rows.delete(k); n++; } return n; },
+  };
+}
+
+test('mute: stored, broadcast as a timestamp-free sessions.changed, and carried on list rows and events', () => {
+  const extras = mutedStore();
+  const { l, sent } = lens(extras);
+  l.observe(CHAT, { key: CHAT, kind: 'direct' });
+  assert.deepEqual(l.setMuted(CHAT, true), [CHAT]);
+  assert.ok(extras.rows.get(CHAT).mutedAt > 0);
+  assert.deepEqual(sent.pop(), { type: 'event', event: 'sessions.changed', payload: { sessionKey: CHAT, reason: 'clawchats-mute', muted: true } });
+  assert.deepEqual(l.setMuted(CHAT, true), [], 'already muted: no write, no event');
+  assert.equal(sent.length, 0);
+
+  const list = l.response((l.outbound(JSON.stringify({ type: 'req', id: 'r1', method: 'sessions.list', params: {} })), {
+    id: 'r1', ok: true, payload: { sessions: [{ key: CHAT, kind: 'direct', unread: true }, { key: LEGACY, kind: 'direct' }] },
+  }));
+  assert.deepEqual(list.payload.sessions.map(s => [s.key, s.muted]), [[CHAT, true], [LEGACY, false]]);
+  // Full (session) and partial events both carry it.
+  assert.equal(l.sessionsChanged({ sessionKey: CHAT, reason: 'patch', session: { key: CHAT, kind: 'direct', unread: true } }).payload.session.muted, true);
+  assert.equal(l.sessionsChanged({ sessionKey: CHAT, phase: 'message', ts: 2 }).payload.muted, true);
+
+  assert.deepEqual(l.setMuted(CHAT, false), [CHAT]);
+  assert.equal(extras.rows.has(CHAT), false);
+  assert.equal(sent.pop().payload.muted, false);
+  assert.equal(l.sessionsChanged({ sessionKey: CHAT, phase: 'message', ts: 3 }).payload.muted, false);
+});
+
+test('mute: bulk keys, survives a restart, goes with the deleted or pruned session', async () => {
+  const extras = mutedStore();
+  const { l } = lens(extras);
+  assert.deepEqual(l.setMuted([CHAT, LEGACY, '', null], true), [CHAT, LEGACY]);
+  const again = lens(extras).l; // connector restart: read from the store
+  assert.equal(again.isMuted(CHAT), true);
+  assert.equal(again.isMuted(LEGACY), true);
+  again.sessionsChanged({ sessionKey: CHAT, reason: 'delete' });
+  assert.equal(again.isMuted(CHAT), false);
+  assert.equal(extras.rows.has(CHAT), false);
+  // A complete roster without LEGACY: deleted while the connector wasn't listening.
+  const pruned = new SessionLens({ broadcast() {}, extras, logger: { info() {}, warn() {} },
+    request: async () => ({ sessions: [{ key: 'agent:main:dashboard:other', kind: 'direct' }] }) });
+  await pruned.seed();
+  assert.equal(pruned.isMuted(LEGACY), false);
+  assert.equal(extras.rows.size, 0);
+});
+
+test('mute: only a chat the gateway has (an unknown or deleted key is refused, not stored as a phantom)', async () => {
+  const calls = [];
+  const l = new SessionLens({ broadcast() {}, logger: { info() {}, warn() {} },
+    request: async (m, p) => { calls.push([m, p.search]); return { sessions: p.search.includes('nope') ? [{ key: `${p.search}-other`, kind: 'direct' }] : [{ key: p.search, kind: 'direct' }] }; } });
+  assert.equal(await l.isLiveChat(CHAT), true);
+  assert.equal(await l.isLiveChat('agent:main:dashboard:00000000-nope'), false, 'chat-shaped but not on the gateway');
+  assert.equal(await l.isLiveChat(DISCORD), false, 'on the gateway but not a chat');
+  assert.equal(await l.isLiveChat(''), false);
+  assert.deepEqual(calls.map(c => c[0]), ['sessions.list', 'sessions.list', 'sessions.list']);
 });

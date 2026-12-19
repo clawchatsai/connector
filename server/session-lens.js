@@ -11,6 +11,8 @@
 //   - keeps the browser from tearing down the connector's own session subscription;
 //   - applies project-style side effects of browser-issued group renames/deletes;
 //   - fills `createdAt` on listed rows from `clawchats import-dates` when the gateway has none;
+//   - sets `muted` on every row it sends (thread_extras kind `muted`): ClawChats hides a muted chat's unread state,
+//     the gateway's own unread is untouched;
 //   - lifts large inline agent avatars out of `agents.list` replies (a workspace image path comes back as a
 //     full-size data URL, 800 KB+): the reply carries `identity.avatarRef`, the image is served once by ref.
 //
@@ -38,6 +40,7 @@ const MAIN_SESSION_KEY = /^agent:[^:]+:main$/;
 const SUBAGENT_KEY = /^agent:[^:]+:subagent:[^:]+$/;
 const MAX_CHILD_DEPTH = 8;
 const ONBOARDING = 'onboarding';
+const MUTED = 'muted';
 // Avatars up to the Control UI avatar editor's budget (avatar-image.ts AVATAR_EDITOR_MAX_DATA_URL_CHARS) stay inline.
 export const AVATAR_INLINE_MAX = 16_000;
 const AVATAR_FIELDS = ['avatarUrl', 'avatar'];
@@ -189,8 +192,53 @@ export class SessionLens {
     this.watching = new Map();
     this.onboarding = new Set(); // onboarding chats (agent main sessions) created from ClawChats
     this.avatars = new Map(); // avatarRef -> data URL lifted out of agents.list (newest last)
+    this.muted = new Set(); // muted chats (thread_extras kind `muted`): every row sent carries `muted`
     try { for (const k of this.extras?.listThreadExtraKeys?.(ONBOARDING) || []) this.onboarding.add(k); }
     catch (e) { this.log.warn?.(`[lens] onboarding chats: ${e.message}`); }
+    try { for (const k of this.extras?.listThreadExtraKeys?.(MUTED) || []) this.muted.add(k); }
+    catch (e) { this.log.warn?.(`[lens] muted chats: ${e.message}`); }
+  }
+
+  // ── Muted chats ─────────────────────────────────────────────────────
+
+  isMuted(key) { return this.muted.has(key); }
+
+  /**
+   * Mute or unmute chats (one key, or a list for a bulk restore). Stored first, then every browser hears a
+   * `sessions.changed` carrying only `muted` (no timestamps, so the store's newer-row guard never drops it).
+   * Returns the keys that changed.
+   */
+  setMuted(keys, on) {
+    const changed = [];
+    for (const key of [].concat(keys)) {
+      if (typeof key !== 'string' || !key || this.muted.has(key) === !!on) continue;
+      if (on) this.extras?.setThreadExtra?.(key, MUTED, { mutedAt: Date.now() });
+      else this.extras?.deleteThreadExtra?.(key, MUTED);
+      if (on) this.muted.add(key); else this.muted.delete(key);
+      changed.push(key);
+    }
+    for (const key of changed) {
+      this.broadcast(JSON.stringify({ type: 'event', event: 'sessions.changed', payload: { sessionKey: key, reason: 'clawchats-mute', muted: !!on } }));
+    }
+    return changed;
+  }
+
+  /**
+   * Can this key be muted: a chat the gateway has and the lens shows. Asks the gateway, so a key that was never a
+   * session (or was deleted meanwhile) is refused instead of stored and broadcast as a phantom chat.
+   */
+  async isLiveChat(key) {
+    if (typeof key !== 'string' || !key) return false;
+    if (!this.request) return this.isVisible(key);
+    const res = await this.request('sessions.list', { search: key, limit: 5, archived: 'all' }, 15000);
+    const row = (res?.sessions || []).find(r => r?.key === key);
+    return !!row && this.observe(key, row);
+  }
+
+  /** A row (or event snapshot) on its way to browsers, with the chat's `muted` flag. */
+  _withMuted(key, out) {
+    out.muted = this.muted.has(key);
+    return out;
   }
 
   /** agents.create replied with an onboarding chat: show it from now on. */
@@ -305,6 +353,7 @@ export class SessionLens {
     this.log.info?.(`[lens] seeded from ${rows} sessions (${this.hidden.size} hidden chat-shaped)`);
     if (complete && live.size && this.extras?.pruneThreadExtras) {
       const dropped = this.extras.pruneThreadExtras(live);
+      for (const k of [...this.muted]) if (!live.has(k)) this.muted.delete(k);
       if (dropped) {
         this.log.info?.(`[lens] dropped bookmarks/extras of ${dropped} deleted sessions`);
         this.broadcast(JSON.stringify({ type: 'clawchats', event: 'bookmarks-changed' }));
@@ -339,12 +388,13 @@ export class SessionLens {
     }
     // Before the visibility check: a deleted session's bookmarks go even if the lens had it hidden.
     if (payload.reason === 'delete' && this.extras) this.extras.deleteThreadExtras?.(key);
+    if (payload.reason === 'delete') this.muted.delete(key);
     const wasOnboarding = payload.reason === 'delete' && this.onboarding.has(key);
     if (wasOnboarding) this._dropOnboardingChats(k => k === key);
     if (wasOnboarding) return { type: 'event', event: 'sessions.changed', payload: trimEvent(payload) };
     if (!this.observe(key, payload.session || payload)) return null;
     const out = trimEvent(payload);
-    if (payload.reason !== 'delete') this._withParent(key, out.session || out);
+    if (payload.reason !== 'delete') this._withMuted(key, this._withParent(key, out.session || out));
     return { type: 'event', event: 'sessions.changed', payload: out };
   }
 
@@ -486,7 +536,7 @@ export class SessionLens {
     for (const row of rows || []) if (row) this.observe(row.key, row);
     for (const row of rows || []) {
       if (!row || !this.isVisible(row.key)) continue;
-      const trimmed = this._withParent(row.key, trimRow(row));
+      const trimmed = this._withMuted(row.key, this._withParent(row.key, trimRow(row)));
       if (!trimmed.createdAt && legacy?.has(row.key)) trimmed.createdAt = legacy.get(row.key);
       out.push(trimmed);
     }

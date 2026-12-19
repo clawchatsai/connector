@@ -34,9 +34,10 @@ function harness({ statuses = [], escalateMs = 120_000, restartOf = null } = {})
     return statuses.length ? statuses.shift() : { status: 201, retryAfterMs: null };
   };
   const topLevel = new Set(['agent:main:dashboard:a', 'agent:main:dashboard:b']);
+  const muted = new Set();
   const n = new PushNotifier({
     store, presence, vapid, post, escalateMs, now: () => now, timers: clock, log: { info() {}, warn() {} }, stateFile: path.join(dir, 'push-pending.json'),
-    lens: { isTopLevel: k => topLevel.has(k) },
+    lens: { isTopLevel: k => topLevel.has(k), isMuted: k => muted.has(k) },
     request: async m => (m === 'agents.list' ? { agents: [{ id: 'main', identity: { name: 'Jarvis' } }] } : null),
     gatewayId: () => 'gw_1', gatewayName: () => 'homebox',
   });
@@ -55,7 +56,7 @@ function harness({ statuses = [], escalateMs = 120_000, restartOf = null } = {})
   const approval = async (event, payload) => { n.onApprovalEvent({ type: 'event', event, payload }); for (let i = 0; i < 5; i++) await flush(); };
   const final = (key, text, extra = {}) => event('chat', { sessionKey: key, state: 'final', runId: 'r', message: { role: 'assistant', content: [{ type: 'text', text }] }, ...extra });
   const present = (on = true) => { presence.update('c1', { visible: on, focused: on, idleMs: 0 }); n.presenceChanged(); };
-  return { n, store, presence, sent, vapidCalls, device, advance, event, approval, final, present, now: () => now, dir, subs };
+  return { n, store, presence, sent, vapidCalls, device, advance, event, approval, final, present, now: () => now, dir, subs, muted };
 }
 
 test('markdown is stripped and the reply is the text after the last tool call', () => {
@@ -103,6 +104,18 @@ test('a reply pushes when away, with chat title, preview, gateway, badge count a
   assert.equal(opts.jwt, 'jwt');
   assert.deepEqual(h.vapidCalls, ['https://fcm.googleapis.com']);
   assert.ok(JSON.stringify(payload).length < 3000);
+});
+
+test('a muted chat still pushes; muted chats leave the badge count', async () => {
+  const h = harness();
+  h.device(`${FCM}desk`);
+  h.n.noteRow('agent:main:dashboard:a', { label: 'Trip plans', unread: true });
+  h.n.noteRow('agent:main:dashboard:b', { label: 'Noisy room', unread: true });
+  h.muted.add('agent:main:dashboard:b');
+  await h.final('agent:main:dashboard:b', 'Another update.');
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].payload.title, 'Noisy room');
+  assert.equal(h.sent[0].payload.unread, 1); // only Trip plans
 });
 
 test('replies: nothing while present, nothing for hidden/sub-agent/automation sessions, nothing without text', async () => {

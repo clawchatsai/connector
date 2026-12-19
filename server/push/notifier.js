@@ -97,9 +97,10 @@ export class PushNotifier {
     this.rows.set(key, r);
   }
 
+  /** The app badge: unread sidebar chats, muted ones left out (ClawChats doesn't show them as unread). */
   unreadCount() {
     let n = 0;
-    for (const [key, r] of this.rows) if (r.unread && this.lens.isTopLevel(key)) n++;
+    for (const [key, r] of this.rows) if (r.unread && this.lens.isTopLevel(key) && !this.lens.isMuted?.(key)) n++;
     return n;
   }
 

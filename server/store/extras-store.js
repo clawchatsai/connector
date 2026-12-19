@@ -2,7 +2,7 @@
 // Registry of what belongs here: EXTRAS.md at the repo root.
 //
 //   project_styles  color/icon, new-chat preset and instructions per gateway session group (groups are just {name, position})
-//   thread_extras   per-session ClawChats data (Intelligence panel etc.), keyed by session key
+//   thread_extras   per-session ClawChats data (Intelligence panel, muted chats etc.), keyed by session key
 //   legacy_created  creation time of chats from before the gateway recorded createdAt
 //   bookmarks       messages the user bookmarked, keyed by id; one per (session key, message id)
 
@@ -142,6 +142,11 @@ export function createExtrasStore(getGlobalDb) {
     /** Session keys that have an extra of `kind` (e.g. the onboarding chats SessionLens shows). */
     listThreadExtraKeys(kind) {
       return db().prepare('SELECT session_key FROM thread_extras WHERE kind = ?').all(kind).map(r => r.session_key);
+    },
+
+    /** Drop one extra of a session (e.g. unmute); returns whether one existed. */
+    deleteThreadExtra(sessionKey, kind) {
+      return db().prepare('DELETE FROM thread_extras WHERE session_key = ? AND kind = ?').run(sessionKey, kind).changes > 0;
     },
 
     deleteThreadExtras(sessionKey) {
