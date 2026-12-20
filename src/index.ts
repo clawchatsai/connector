@@ -75,6 +75,7 @@ interface AppInstance {
     hello?: { features?: { methods?: unknown } } | null;
   };
   setupBrowserWs: (wss: unknown) => void;
+  chatsList: () => Promise<unknown>;
   debugLogger: {
     start: (ts: string, originatingClient: unknown) => { sessionId: string | null; error?: string };
     saveDump: (payload: Record<string, unknown>) => { sessionId: string | null; files: string[] };
@@ -279,6 +280,11 @@ interface PluginApi {
     opts?: { name?: string; description?: string; priority?: number }
   ) => void;
   registerTool?: (tool: unknown, opts?: { name?: string }) => void;
+  registerGatewayMethod?: (
+    method: string,
+    handler: (ctx: { params?: unknown; respond: (ok: boolean, payload?: unknown, error?: { code: string; message: string }) => void }) => void | Promise<void>,
+    opts?: { scope?: string },
+  ) => void;
   runtime: {
     requestRestart?: (reason: string) => void;
     llm?: { complete: (params: Record<string, unknown>) => Promise<{ text?: string; provider?: string; model?: string }> };
@@ -1765,6 +1771,14 @@ const plugin: OpenClawPluginDefinition = {
       start: (ctx) => startClawChats(ctx, api),
       stop: (ctx) => stopClawChats(ctx),
     });
+
+    // clawchats.chats.list: the sidebar (projects → chats) for non-browser clients, e.g. omi-server driving the
+    // Even G2 glasses. Read-only; the roster goes through the same lens as a browser's (server/chats-list.js).
+    api.registerGatewayMethod?.('clawchats.chats.list', async ({ respond }) => {
+      if (!app) { respond(false, undefined, { code: 'UNAVAILABLE', message: 'ClawChats connector is not running yet' }); return; }
+      try { respond(true, await app.chatsList()); }
+      catch (e) { respond(false, undefined, { code: 'UNAVAILABLE', message: (e as Error).message }); }
+    }, { scope: 'operator.read' });
 
     // CLI commands
     api.registerCli((ctx) => {

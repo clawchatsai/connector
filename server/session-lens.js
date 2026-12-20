@@ -525,6 +525,9 @@ export class SessionLens {
     return (typeof ref === 'string' && this.avatars.get(ref)) || null;
   }
 
+  /** The rows of a full roster a browser would get (non-browser clients: server/chats-list.js). */
+  visibleRows(rows) { return this._visibleRows(rows); }
+
   _visibleRows(rows) {
     // Creation times of pre-gateway chats (their gateway row has no createdAt). Read per list so
     // `import-dates` applies without a restart; the browser store merges rows, so filling list
