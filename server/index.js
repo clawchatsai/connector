@@ -42,6 +42,7 @@ import { checkRepoDoc } from './peer/notes-sync.js';
 import { connectorVersion } from './peer/version.js';
 import { createHelperSessions } from './helper-sessions.js';
 import { createChatLinks } from './chat-link.js';
+import { listChats } from './chats-list.js';
 import { send, sendError, parseBody, uuid, matchRoute, setCors, parseRequestUrl } from './util/http.js';
 
 // PORT is passed via createApp(config.port); env var is read by plugin host (src/index.ts).
@@ -599,6 +600,8 @@ export function createApp(config = {}) {
     setupBrowserWs,
     debugLogger,
     dataDir: DATA_DIR,
+    // clawchats.chats.list (src/index.ts registers it as a gateway method)
+    chatsList: () => listChats({ lens: gatewayClient.lens, request: gwRequest, styles: () => extras.getProjectStyles() }),
   };
 }
 
