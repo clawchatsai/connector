@@ -22,7 +22,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { totpCandidates } from './totp.js';
-import { writeFileAtomic, MAX_DEVICES, type AuthConfigResult } from './config-store.js';
+import { writeFileAtomic, devicesToReplace, type AddDeviceResult, type AuthConfigResult } from './config-store.js';
 import type { PairedDevice } from './plugin-config.js';
 import {
   AUTH_VERSION, transcript, deviceIdOf, verifyEd25519, isEd25519Spki, pairProof, proofEquals, type ChannelBinding,
@@ -67,8 +67,8 @@ export interface BrowserChannelHooks {
   consumeBackupCode: (hash: string) => boolean;
   /** This connector's identity (server/peer/keys.js): the public key (SPKI base64) and Ed25519 signing. */
   connectorKey: { publicKey: string; sign: (data: string) => string };
-  /** Save a newly paired device in the config on disk, if its TOTP secret is still `totpSecret` (the one the code was checked against). */
-  addDevice: (device: PairedDevice, totpSecret: string) => 'ok' | 'full' | 'gone' | 'stale';
+  /** Save a newly paired device in the config on disk, if its TOTP secret is still `totpSecret` (the one the code was checked against). `connected`: device ids that may not be unpaired to make room. */
+  addDevice: (device: PairedDevice, totpSecret: string, connected: ReadonlySet<string>) => AddDeviceResult;
   /** A paired device logged in (updates its lastSeen; failures are not the login's problem). */
   touchDevice: (deviceId: string) => void;
   /** Fields added to `auth-ok` (the gateway's method list, so the browser needn't probe for each method). */
@@ -331,7 +331,8 @@ function authPair(ch: ChannelState, msg: Record<string, unknown>, hooks: Browser
   if (!cfg.ok) return refuseSetup(ch, cfg.reason, hooks);
   const config = cfg.config;
   const deviceId = deviceIdOf(devicePub);
-  if (config.devices.length >= MAX_DEVICES && !config.devices.some(d => d.deviceId === deviceId)) {
+  // Refused before the code is looked at, so a backup code is not used up for nothing
+  if (!config.devices.some(d => d.deviceId === deviceId) && !devicesToReplace(config.devices, connectedDeviceIds())) {
     return failure(ch, 'too_many_devices');
   }
 
@@ -369,10 +370,13 @@ function authPair(ch: ChannelState, msg: Record<string, unknown>, hooks: Browser
 
   const now = new Date().toISOString();
   const device: PairedDevice = { deviceId, pubkey: devicePub, label: label.trim(), createdAt: now, lastSeen: now };
-  const added = hooks.addDevice(device, config.totp.secret);
-  if (added === 'gone') return refuseSetup(ch, 'missing', hooks);
-  if (added === 'full') return failure(ch, 'too_many_devices');
-  if (added === 'stale') return failure(ch, 'invalid_code'); // `reauth` ran while the code was being checked
+  const added = hooks.addDevice(device, config.totp.secret, connectedDeviceIds());
+  if (added.status === 'gone') return refuseSetup(ch, 'missing', hooks);
+  if (added.status === 'full') return failure(ch, 'too_many_devices');
+  if (added.status === 'stale') return failure(ch, 'invalid_code'); // `reauth` ran while the code was being checked
+  for (const d of added.replaced) {
+    hooks.log.warn(`Unpaired "${d.label}" (${d.deviceId}, last login ${d.lastSeen}) to make room for "${device.label}"`);
+  }
   succeed(ch, device, true, hooks);
 }
 
@@ -388,6 +392,13 @@ function pendingCount(): number {
   let n = 0;
   for (const ch of channels) if (ch.status === 'pending') n++;
   return n;
+}
+
+/** Devices logged in on an open channel. */
+function connectedDeviceIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const ch of channels) if (ch.status === 'authenticated' && ch.device) ids.add(ch.device.deviceId);
+  return ids;
 }
 
 function succeed(ch: ChannelState, device: PairedDevice, paired: boolean, hooks: BrowserChannelHooks): void {

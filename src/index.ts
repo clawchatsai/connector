@@ -825,7 +825,7 @@ function setupDataChannelHandler(
   attachBrowserChannel(dc, connectionId, {
     loadAuthConfig: () => readAuthConfig(CONFIG_FILE),
     connectorKey: app.peerKey,
-    addDevice: (device, totpSecret) => addDevice(CONFIG_FILE, device, totpSecret),
+    addDevice: (device, totpSecret, connected) => addDevice(CONFIG_FILE, device, totpSecret, connected),
     touchDevice: (deviceId) => {
       try { touchDevice(CONFIG_FILE, deviceId); } catch (e) { ctx.logger.warn(`Could not save last-seen for device ${deviceId}: ${(e as Error).message}`); }
     },

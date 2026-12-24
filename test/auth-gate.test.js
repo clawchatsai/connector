@@ -69,16 +69,16 @@ function reauth() {
 
 function hooks() {
   const h = {
-    handled: [], authenticated: [], failures: [], errors: [],
+    handled: [], authenticated: [], failures: [], errors: [], warnings: [],
     loadAuthConfig: () => readAuthConfig(CONFIG),
     consumeBackupCode: (hash) => removeBackupCode(CONFIG, hash),
     connectorKey: KEY,
-    addDevice: (d, secret) => addDevice(CONFIG, d, secret),
+    addDevice: (d, secret, connected) => addDevice(CONFIG, d, secret, connected),
     touchDevice: (id) => touchDevice(CONFIG, id),
     onAuthenticated: (info) => { h.authenticated.push(info); },
     onMessage: (m) => { h.handled.push(m); },
     onLoginFailure: (r) => { h.failures.push(r); },
-    log: { info() {}, warn() {}, error: (m) => h.errors.push(m) },
+    log: { info() {}, warn: (m) => h.warnings.push(m), error: (m) => h.errors.push(m) },
   };
   return h;
 }
@@ -122,7 +122,7 @@ function pairedSetup() {
   writeConfig(CONFIG, cfg);
   const browser = makeBrowser('Chrome on Windows');
   const now = new Date().toISOString();
-  assert.equal(addDevice(CONFIG, { deviceId: browser.deviceId, pubkey: browser.pub, label: browser.label, createdAt: now, lastSeen: now }, cfg.totp.secret), 'ok');
+  assert.equal(addDevice(CONFIG, { deviceId: browser.deviceId, pubkey: browser.pub, label: browser.label, createdAt: now, lastSeen: now }, cfg.totp.secret).status, 'ok');
   return { cfg, codes, browser };
 }
 
@@ -445,26 +445,76 @@ test('a TOTP code pairs only once (replay guard), also across a restart', async 
   assert.deepEqual(await send(dcb2, pairMsg(b, dcb2.binding, code)), { type: 'auth-failed', reason: 'invalid_code' });
 });
 
-test(`at most ${MAX_DEVICES} browsers pair; re-pairing a known one is fine`, async () => {
-  const { cfg } = makeConfig();
-  writeConfig(CONFIG, cfg);
-  const now = new Date().toISOString();
+/** A config with MAX_DEVICES browsers paired; b0 has the oldest login, b1 the next, ... */
+function fullSetup() {
+  const { cfg, codes } = makeConfig();
   const known = Array.from({ length: MAX_DEVICES }, (_, i) => makeBrowser(`b${i}`));
-  for (const b of known) addDevice(CONFIG, { deviceId: b.deviceId, pubkey: b.pub, label: b.label, createdAt: now, lastSeen: now }, cfg.totp.secret);
-  const extra = makeBrowser('one too many');
+  const at = (i) => new Date(Date.UTC(2026, 0, 1 + i)).toISOString();
+  // stored newest first: the order in the file must not decide who goes
+  cfg.devices = known.map((b, i) => ({ deviceId: b.deviceId, pubkey: b.pub, label: b.label, createdAt: at(0), lastSeen: at(i) })).reverse();
+  writeConfig(CONFIG, cfg);
+  return { cfg, codes, known };
+}
+const pairedIds = () => readAuthConfig(CONFIG).config.devices.map(d => d.deviceId);
+
+test('full: a new browser replaces the one with the oldest login, which must pair again', async () => {
+  const { cfg, known } = fullSetup();
+  const extra = makeBrowser('one more');
   const h = hooks();
-  const dc = open(h);
-  assert.deepEqual(await pair(dc, extra, cfg), { type: 'auth-failed', reason: 'too_many_devices' });
-  assert.equal(JSON.parse(fs.readFileSync(CONFIG, 'utf8')).devices.length, MAX_DEVICES);
-  // a known device may pair again (new code, new label)
-  const again = open(hooks());
+  assert.equal((await pair(open(h), extra, cfg)).type, 'auth-ok');
+  assert.equal(pairedIds().length, MAX_DEVICES);
+  assert.deepEqual(new Set(pairedIds()), new Set([...known.slice(1), extra].map(b => b.deviceId)));
+  assert.equal(h.warnings.filter(m => m.includes('Unpaired "b0"') && m.includes(known[0].deviceId)).length, 1, 'the removal is logged');
+  const old = open(hooks());
+  assert.deepEqual(await send(old, deviceLogin(known[0], old.binding)), { type: 'auth-failed', reason: 'unknown_device' });
+});
+
+test('full: connected browsers are never replaced, and stay signed in', async () => {
+  const { cfg, known } = fullSetup();
+  const dc = open(hooks());
+  assert.equal((await send(dc, deviceLogin(known[0], dc.binding))).type, 'auth-ok');
+  touchDevice(CONFIG, known[0].deviceId, '2020-01-01T00:00:00.000Z'); // a tab open for long: still the oldest login
+  assert.equal((await pair(open(hooks()), makeBrowser('one more'), cfg)).type, 'auth-ok');
+  assert.ok(pairedIds().includes(known[0].deviceId));
+  assert.ok(!pairedIds().includes(known[1].deviceId), 'the next oldest went instead');
+  assert.deepEqual(revokeStaleChannels(readAuthConfig(CONFIG)), []);
+  assert.ok(!dc.closed);
+});
+
+test('full: a wrong code or a bad signature removes nobody', async () => {
+  const { cfg } = fullSetup();
+  const before = fs.readFileSync(CONFIG, 'utf8');
+  const extra = makeBrowser('guesser');
+  const dc = open(hooks());
   const code = generateTotp(cfg.totp.secret);
-  assert.equal(readAuthConfig(CONFIG).config.devices.length, MAX_DEVICES);
-  assert.equal((await send(again, pairMsg(known[0], again.binding, code, 'totp', 'renamed'))).type, 'auth-ok');
-  const disk = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
-  assert.equal(disk.devices.length, MAX_DEVICES);
-  assert.equal(disk.devices.find(d => d.deviceId === known[0].deviceId).label, 'renamed');
-  assert.equal(disk.devices.find(d => d.deviceId === known[0].deviceId).createdAt, now, 'createdAt kept');
+  const wrong = String((Number(code) + 1) % 1e6).padStart(6, '0');
+  assert.equal((await send(dc, pairMsg(extra, dc.binding, wrong))).reason, 'invalid_code');
+  const other = open(hooks());
+  assert.equal((await send(other, pairMsg(extra, dc.binding, code))).reason, 'invalid_signature');
+  assert.equal(fs.readFileSync(CONFIG, 'utf8'), before);
+});
+
+test('full and every browser connected: refused, and the backup code is not used up', async () => {
+  const { codes, known } = fullSetup();
+  for (const b of known) {
+    const dc = open(hooks());
+    assert.equal((await send(dc, deviceLogin(b, dc.binding))).type, 'auth-ok');
+  }
+  const before = readAuthConfig(CONFIG).config.backupCodeHashes.length;
+  const dc = open(hooks());
+  assert.deepEqual(await send(dc, pairMsg(makeBrowser('no room'), dc.binding, codes[0], 'backup')), { type: 'auth-failed', reason: 'too_many_devices' });
+  assert.equal(readAuthConfig(CONFIG).config.backupCodeHashes.length, before);
+  assert.equal(pairedIds().length, MAX_DEVICES);
+});
+
+test('full: re-pairing a known browser replaces nobody', async () => {
+  const { cfg, known } = fullSetup();
+  const createdAt = readAuthConfig(CONFIG).config.devices[0].createdAt;
+  assert.equal((await pair(open(hooks()), known[5], cfg, { label: 'renamed' })).type, 'auth-ok');
+  assert.deepEqual(new Set(pairedIds()), new Set(known.map(b => b.deviceId)));
+  const d = readAuthConfig(CONFIG).config.devices.find(x => x.deviceId === known[5].deviceId);
+  assert.equal(d.label, 'renamed');
+  assert.equal(d.createdAt, createdAt, 'createdAt kept');
 });
 
 // ── 5. Device login: what is bound, what is refused ──────────────────────────
@@ -615,7 +665,7 @@ test('reauth between the code check and the save does not pair the device under 
   reauth();
   const b = makeBrowser();
   const now = new Date().toISOString();
-  assert.equal(addDevice(CONFIG, { deviceId: b.deviceId, pubkey: b.pub, label: 'x', createdAt: now, lastSeen: now }, cfg.totp.secret), 'stale');
+  assert.equal(addDevice(CONFIG, { deviceId: b.deviceId, pubkey: b.pub, label: 'x', createdAt: now, lastSeen: now }, cfg.totp.secret).status, 'stale');
   assert.deepEqual(JSON.parse(fs.readFileSync(CONFIG, 'utf8')).devices, []);
 });
 
@@ -707,7 +757,7 @@ test('device writes re-read the config; unrelated changes are never undone', () 
   const now = new Date().toISOString();
   const bs = Array.from({ length: 6 }, (_, i) => makeBrowser(`b${i}`));
   for (const [i, b] of bs.entries()) {
-    assert.equal(addDevice(CONFIG, { deviceId: b.deviceId, pubkey: b.pub, label: b.label, createdAt: now, lastSeen: now }, cfg.totp.secret), 'ok');
+    assert.equal(addDevice(CONFIG, { deviceId: b.deviceId, pubkey: b.pub, label: b.label, createdAt: now, lastSeen: now }, cfg.totp.secret).status, 'ok');
     updateConfig(CONFIG, (c) => { c.gatewayId = `gw-${i}`; });
   }
   removeDevices(CONFIG, d => d.label === 'b2');
