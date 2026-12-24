@@ -143,28 +143,46 @@ const isDevice = (d: unknown): d is PairedDevice => {
     && typeof x.label === 'string' && typeof x.createdAt === 'string' && typeof x.lastSeen === 'string';
 };
 
-/** The most browsers one connector pairs with. */
-export const MAX_DEVICES = 20;
+/** The most browsers one connector pairs with. A new one past that replaces the one with the oldest login. */
+export const MAX_DEVICES = 50;
+
+/**
+ * The paired devices that must go so one more fits: those with the oldest login that are not in
+ * `connected` (device ids). [] = there is room; null = full, and too few can go.
+ */
+export function devicesToReplace(devices: PairedDevice[], connected: ReadonlySet<string>): PairedDevice[] | null {
+  const excess = devices.length - MAX_DEVICES + 1;
+  if (excess <= 0) return [];
+  const idle = devices.filter(d => !connected.has(d.deviceId))
+    .sort((a, b) => (Date.parse(a.lastSeen) || 0) - (Date.parse(b.lastSeen) || 0));
+  return idle.length >= excess ? idle.slice(0, excess) : null;
+}
+
+export type AddDeviceResult =
+  /** replaced: devices that were unpaired to make room */
+  | { status: 'ok'; replaced: PairedDevice[] }
+  /** full: MAX_DEVICES others are paired and connected; gone: no config; stale: the TOTP secret is
+   *  no longer the one the pairing code was checked against (a `reauth` ran in between) */
+  | { status: 'full' } | { status: 'gone' } | { status: 'stale' };
 
 /**
  * Pair a device (or refresh the label of one that is already paired): re-reads the config, so
- * nothing else in it is overwritten. 'full' = MAX_DEVICES others are already paired; 'gone' = no
- * config; 'stale' = the TOTP secret is no longer the one the pairing code was checked against
- * (a `reauth` ran in between).
+ * nothing else in it is overwritten. When full, unpairs the device with the oldest login that is
+ * not in `connected`.
  */
-export function addDevice(file: string, device: PairedDevice, totpSecret: string): 'ok' | 'full' | 'gone' | 'stale' {
-  let result: 'ok' | 'full' | 'stale' = 'ok';
+export function addDevice(file: string, device: PairedDevice, totpSecret: string, connected: ReadonlySet<string> = new Set()): AddDeviceResult {
+  let result: AddDeviceResult = { status: 'gone' };
   const saved = updateConfig(file, (cfg) => {
-    if (cfg.totp?.secret !== totpSecret) { result = 'stale'; return false; }
+    if (cfg.totp?.secret !== totpSecret) { result = { status: 'stale' }; return false; }
     const all = Array.isArray(cfg.devices) ? cfg.devices : [];
     const before = all.find(d => d.deviceId === device.deviceId);
-    const list = all.filter(d => d.deviceId !== device.deviceId);
-    if (list.length >= MAX_DEVICES) { result = 'full'; return false; }
-    result = 'ok';
-    list.push(before ? { ...device, createdAt: before.createdAt } : device);
-    cfg.devices = list;
+    const others = all.filter(d => d.deviceId !== device.deviceId);
+    const replaced = before ? [] : devicesToReplace(others, connected);
+    if (!replaced) { result = { status: 'full' }; return false; }
+    result = { status: 'ok', replaced };
+    cfg.devices = [...others.filter(d => !replaced.includes(d)), before ? { ...device, createdAt: before.createdAt } : device];
   });
-  return saved ? result : 'gone';
+  return saved ? result : { status: 'gone' };
 }
 
 /** Remove the devices `match` selects; returns them. Re-reads the config first. */
