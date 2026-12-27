@@ -209,7 +209,7 @@ export function createApp(config = {}) {
   const handleTalkOffer = createTalkOfferHandler({ gatewayWsUrl: gatewayUrl });
 
   // Settings — file I/O lives in settings.js
-  const { handleGetSettings, handleSaveSettings } = createSettingsHandlers(SETTINGS_FILE);
+  const { handleGetSettings, handleSaveSettings, omiConfig } = createSettingsHandlers(SETTINGS_FILE);
 
   // Auth middleware
   function checkAuth(req, res) {
@@ -603,6 +603,8 @@ export function createApp(config = {}) {
     dataDir: DATA_DIR,
     // clawchats.chats.list (src/index.ts registers it as a gateway method)
     chatsList: () => listChats({ lens: gatewayClient.lens, request: gwRequest, styles: () => extras.getProjectStyles() }),
+    // clawchats.omi.config: the Omi home chat + handoff list from the settings, validated (controllers/settings.js)
+    omiConfig,
   };
 }
 

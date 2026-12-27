@@ -8,7 +8,7 @@
   },
   "reload": { "turnHandover": true },
   "contracts": {
-    "tools": ["handoff", "clawchats_link", "clawchats_messages"]
+    "tools": ["handoff", "clawchats_link", "clawchats_messages", "switch_agent"]
   },
   "configSchema": {
     "type": "object",
