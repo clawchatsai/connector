@@ -62,6 +62,7 @@ export function createApp(config = {}) {
   const gatewayToken   = config.gatewayToken !== undefined ? config.gatewayToken : authToken;
   const gatewayUrl     = config.gatewayUrl   || GATEWAY_WS_URL;
   const openaiApiKey   = config.openaiApiKey || null;
+  const transcription  = config.transcription || null; // the user's own transcription server (controllers/transcribe.js)
   const handleTitle    = createTitleHandler(config.llm); // api.runtime.llm (plugin mode only)
   const shares         = createShareHandlers({ dataDir: DATA_DIR }); // share links → the user's own bucket
 
@@ -306,7 +307,7 @@ export function createApp(config = {}) {
         const { base } = await parseBody(req);
         return chatLinks.setBase(base) ? send(res, 200, { ok: true }) : sendError(res, 400, 'base must be an https app address ending in /');
       }
-      if (method === 'POST' && urlPath === '/api/transcribe') return await handleTranscribe(req, res, { openaiApiKey });
+      if (method === 'POST' && urlPath === '/api/transcribe') return await handleTranscribe(req, res, { openaiApiKey, transcription });
       if (method === 'GET' && urlPath === '/api/health') return send(res, 200, { ok: true, now: Date.now(), workspace: getWorkspaces().active, uptime: process.uptime(), progressCardReminder: config.progressCardReminder?.(), projectInstructions: config.projectInstructions?.() });
       if (method === 'GET' && urlPath === '/api/agents') return handleAgents(req, res);
       if (method === 'POST' && urlPath === '/api/title') return await handleTitle(req, res);

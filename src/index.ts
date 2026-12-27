@@ -25,6 +25,8 @@ import { registerChatLink as registerChatLinkJs } from '../server/chat-link.js';
 import { registerProgressReminder as registerProgressReminderJs, blockedLogLine } from '../server/progress-reminder.js';
 // @ts-expect-error server/ is plain JS without type declarations; the hook registers in register()
 import { registerProjectInstructions as registerProjectInstructionsJs } from '../server/project-instructions.js';
+// @ts-expect-error server/ is plain JS without type declarations
+import { loadTranscription } from '../server/controllers/transcribe.js';
 import type { PluginConfig } from './plugin-config.js';
 import { SignalingClient } from './signaling-client.js';
 // Lazy-imported after ensureNativeModules() builds the native binary.
@@ -541,6 +543,7 @@ async function runClawChats(ctx: PluginServiceContext, api: PluginApi): Promise<
       openPeer: (shareId: string) => openPeerLink(shareId),
     },
     push: { requestVapid },
+    transcription: loadTranscription(api.config, { pluginId: PLUGIN_ID, logError: (m: string) => ctx.logger.error(m) }),
     openaiApiKey:  (() => {
       // Resolve OpenAI API key: openclaw config → env var
       try {

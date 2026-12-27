@@ -16,6 +16,9 @@
     "properties": {
       "handoff": {
         "description": "Per-agent scope for the handoff tool: { \"allow\": { \"<agentId>\": [\"*\" | \"HANDOFF_NAME\" | \"HANDOFF_PREFIX_*\"] } }. Without allow, every agent the tool policy gives handoff opens any HANDOFF_* entry; with allow, an agent opens only what its list matches and an unlisted agent opens nothing. Validated by the connector, not here, so a mistake can't stop the gateway: a malformed value makes handoff refuse every request, logs an error at plugin start, and shows as INVALID in openclaw clawchats status."
+      },
+      "transcription": {
+        "description": "Your own transcription server for dictation, instead of OpenAI: { \"url\": \"https://host/v1/audio/transcriptions\", \"keyFile\": \"~/path/to/key\" }. The server takes OpenAI's multipart upload and returns {\"text\": \"...\"}; the key file's content is sent as a Bearer token. When set, recordings never go to OpenAI: if the server fails, dictation shows an error. Validated by the connector, not here, so a mistake can't stop the gateway: a malformed value makes dictation refuse every recording and logs an error at plugin start."
       }
     },
     "required": []

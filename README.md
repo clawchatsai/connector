@@ -141,6 +141,18 @@ Until it's set, the instructions are saved but not used, and the Project setting
 
 The decision is per chat, made by the connector, because the gateway has no owner signal for every runtime and turns from people you share with reach it through the connector. If anything fails, the turn runs without the instructions. An edit applies from each chat's next turn, which costs one prompt-cache rewrite per open chat; unchanged turns are cached as before. Instructions are capped at 8,000 characters. When you save, any file path in them that doesn't exist on this machine is flagged under the box (relative paths are read from the agent workspace).
 
+## Dictation with your own transcription server
+
+Dictation sends recordings to OpenAI. To use your own server instead, one that takes the same multipart upload as OpenAI's `/v1/audio/transcriptions` and returns `{"text": "..."}`:
+
+```bash
+openclaw config set plugins.entries.connector.config.transcription '{"url":"https://stt.example.com/v1/audio/transcriptions","keyFile":"~/.config/stt/key"}'
+```
+
+Both fields are required. The key file's content is sent as a Bearer token and read for each recording, so a new key needs no reload. The server has to accept what browsers record: WebM or MP4.
+
+While it's set, recordings go only to that server, never to OpenAI. If it fails, takes longer than 25 seconds or the setting is invalid, dictation shows an error. To go back to OpenAI: `openclaw config unset plugins.entries.connector.config.transcription`. Talk (live voice calls) doesn't use this setting.
+
 ## Configuration
 
 Config is read in priority order:
