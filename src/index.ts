@@ -21,6 +21,8 @@ import { createRequire } from 'node:module';
 import { registerHandoff as registerHandoffJs, describeAllowlist } from '../server/handoff.js';
 // @ts-expect-error server/ is plain JS without type declarations; the tool registers in register()
 import { registerChatLink as registerChatLinkJs } from '../server/chat-link.js';
+// @ts-expect-error server/ is plain JS without type declarations; the tool registers in register()
+import { createSwitchDesk, switchAgentTool, SWITCH_GUIDANCE } from '../server/omi-switch.js';
 // @ts-expect-error server/ is plain JS without type declarations; the hook registers in register()
 import { registerProgressReminder as registerProgressReminderJs, blockedLogLine } from '../server/progress-reminder.js';
 // @ts-expect-error server/ is plain JS without type declarations; the hook registers in register()
@@ -78,6 +80,7 @@ interface AppInstance {
   };
   setupBrowserWs: (wss: unknown) => void;
   chatsList: () => Promise<unknown>;
+  omiConfig: () => unknown;
   debugLogger: {
     start: (ts: string, originatingClient: unknown) => { sessionId: string | null; error?: string };
     saveDump: (payload: Record<string, unknown>) => { sessionId: string | null; files: string[] };
@@ -281,7 +284,7 @@ interface PluginApi {
     handler: (event: Record<string, unknown>, ctx: Record<string, unknown>) => unknown | Promise<unknown>,
     opts?: { name?: string; description?: string; priority?: number }
   ) => void;
-  registerTool?: (tool: unknown, opts?: { name?: string }) => void;
+  registerTool?: (tool: unknown, opts?: { name?: string; promptGuidance?: string }) => void;
   registerGatewayMethod?: (
     method: string,
     handler: (ctx: { params?: unknown; respond: (ok: boolean, payload?: unknown, error?: { code: string; message: string }) => void }) => void | Promise<void>,
@@ -1782,6 +1785,23 @@ const plugin: OpenClawPluginDefinition = {
       try { respond(true, await app.chatsList()); }
       catch (e) { respond(false, undefined, { code: 'UNAVAILABLE', message: (e as Error).message }); }
     }, { scope: 'operator.read' });
+
+    // clawchats.omi.config: Settings → Wearables → Omi (home chat + which agents a voice call can be handed to, and
+    // their chats) for omi-server. Read-only; only the validated `omi` section of the settings, nothing else.
+    api.registerGatewayMethod?.('clawchats.omi.config', async ({ respond }) => {
+      if (!app) { respond(false, undefined, { code: 'UNAVAILABLE', message: 'ClawChats connector is not running yet' }); return; }
+      try { respond(true, app.omiConfig()); }
+      catch (e) { respond(false, undefined, { code: 'UNAVAILABLE', message: (e as Error).message }); }
+    }, { scope: 'operator.read' });
+
+    // `switch_agent` agent tool (server/omi-switch.js): put him through to another agent on an Omi call. omi-server makes
+    // the switch and says how it went through clawchats.omi.switched.
+    const switchDesk = createSwitchDesk();
+    api.registerGatewayMethod?.('clawchats.omi.switched', async ({ params, respond }) => {
+      try { respond(true, switchDesk.report(params)); }
+      catch (e) { respond(false, undefined, { code: 'INVALID_REQUEST', message: (e as Error).message }); }
+    }, { scope: 'operator.write' });
+    api.registerTool?.(switchAgentTool(() => app?.omiConfig() ?? null, switchDesk), { name: 'switch_agent', promptGuidance: SWITCH_GUIDANCE });
 
     // CLI commands
     api.registerCli((ctx) => {
