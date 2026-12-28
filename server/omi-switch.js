@@ -75,7 +75,15 @@ export function switchTargets(config, key) {
   if (!here && key !== config.homeChat) return [];
   const home = config.homeChat?.split(':')[1] ?? 'home';
   const agents = config.handoff.filter(r => r.chat !== key && r.agent !== home).map(r => ({ id: r.agent, name: spoken(r), also: r.names.slice(1) }));
-  return key === config.homeChat ? agents : [{ id: home, name: 'their main assistant (home)', also: [] }, ...agents];
+  return key === config.homeChat ? agents : [{ id: home, name: 'their main assistant (home)', also: [], home: true }, ...agents];
+}
+
+const compact = s => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+/** The target an agent means by `to`: its id, else its id or a name however it is written ("HomiaDev" for main = "homia dev").
+ *  Same rule as omi-server (handoff.ts switchTarget), which reads the same `to`. */
+export function findTarget(targets, to) {
+  const c = compact(to);
+  return targets.find(t => t.id === to) ?? (c ? targets.find(t => [t.id, t.name, ...t.also].some(n => compact(n) === c)) ?? (c === 'home' ? targets.find(t => t.home) : undefined) : undefined);
 }
 
 /**
@@ -110,14 +118,15 @@ export function switchAgentTool(getConfig, desk) {
         parameters: {
           type: 'object', additionalProperties: false, required: ['to'],
           properties: {
-            to: { type: 'string', enum: targets.map(t => t.id), description: 'The agent he asked for' },
+            // No enum: the gateway refuses anything outside it before the tool runs, and agents also pass names ("HomiaDev").
+            to: { type: 'string', minLength: 1, maxLength: 64, description: `The agent he asked for: ${targets.map(t => t.id).join(', ')}` },
             question: { type: 'string', maxLength: 1000, description: 'What he already said he wants from that agent, in his words. Leave out if nothing.' },
           },
         },
         async execute(_id, params, signal) {
-          const t = targets.find(x => x.id === params?.to);
-          if (!t) return result({ error: `Unknown agent. Use one of: ${targets.map(x => x.id).join(', ')}` });
-          const r = await desk.wait(key, t.id, signal);
+          const t = findTarget(targets, params?.to);
+          if (!t) return result({ error: `Unknown agent. Use one of: ${targets.map(x => `${x.id} (${x.name})`).join(', ')}` });
+          const r = await desk.wait(key, params.to, signal); // omi-server reports with the same words
           return result(r.ok ? { status: 'switched', to: t.id, note: `He is on the line with ${t.name} now and no longer hears you. Nothing more to say.` } : r);
         },
       };
