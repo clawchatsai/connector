@@ -100,6 +100,15 @@ test('chat entries carry running and a bounded preview', () => {
   assert.equal(p.chats[0].preview.length, 200);
 });
 
+test('a chat whose subagents are at work says so, apart from its own run', async () => {
+  const { lens, request } = setup({ rows: [
+    row('a', { hasActiveRun: false, hasActiveSubagentRun: true }), row('b', { hasActiveRun: true }), row('c', { hasActiveSubagentRun: false }),
+  ], groups: [] });
+  const { projects } = await listChats({ lens, request });
+  assert.deepEqual(Object.fromEntries(projects[0].chats.map(c => [c.key.split(':').pop(), [c.running, c.subagents]])),
+    { a: [false, true], b: [true, false], c: [false, false] });
+});
+
 test('before the connector is up: a clear error', async () => {
   await assert.rejects(listChats({ lens: null, request: null }), /not running yet/);
 });

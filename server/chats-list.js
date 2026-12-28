@@ -10,7 +10,7 @@ const DEFAULT_PROJECT = 'Default';
 const PLACEHOLDER_TITLE = 'New chat';
 const PAGE = 1000;
 const MAX_PAGES = 50;
-// Session rows this answer carries per chat (the glasses show title, unread and running).
+// Session rows this answer carries per chat (the glasses show title, unread, running and subagents).
 const PREVIEW_MAX = 200;
 
 /** chat-store.js projectOf */
@@ -66,6 +66,8 @@ export function groupChats(rows, groups) {
       pinned: !!r.pinned,
       completed: !!r.archived,
       running: !!r.hasActiveRun,
+      // Something it spawned is at work, at any depth (sub-chats too): idle itself, but not done (sidebar "Subagents working").
+      subagents: r.hasActiveSubagentRun === true,
       activityAt: activityAt(r),
       ...(typeof r.lastMessagePreview === 'string' && r.lastMessagePreview ? { preview: r.lastMessagePreview.slice(0, PREVIEW_MAX) } : {}),
     }));
@@ -77,7 +79,7 @@ export function groupChats(rows, groups) {
  * The method body. `request` is the connector's gateway RPC; `lens` the SessionLens.
  * `styles` (optional) returns the project styles extras ({ [project]: { preset, … } }): a project's saved new-chat
  * preset goes with it, so a client creating a chat there starts it the way the web app does (project-preset.js).
- * Returns { projects: [{ name, unread, preset?, chats: [{ key, title, unread, markedUnreadAt, pinned, completed, running, activityAt, preview? }] }] }.
+ * Returns { projects: [{ name, unread, preset?, chats: [{ key, title, unread, markedUnreadAt, pinned, completed, running, subagents, activityAt, preview? }] }] }.
  */
 export async function listChats({ lens, request, styles }) {
   if (!lens || !request) throw new Error('ClawChats connector is not running yet');
