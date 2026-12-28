@@ -152,7 +152,7 @@ function resolveGatewayWsUrl(gatewayConfig?: Record<string, unknown>): string {
 }
 /** Set when the service starts; the Desktop tunnels read it. */
 let GATEWAY_WS_URL = resolveGatewayWsUrl();
-/** Open Desktop tunnels per browser connection (server/desktop-tunnel.js); a viewer uses one or two. */
+/** Open tunnels per browser connection: Desktop (server/desktop-tunnel.js; a viewer uses one or two) and speech (server/speech-stream.js; one). */
 const desktopTunnels = new Map<string, Set<{ close(): void }>>();
 const MAX_TUNNELS_PER_CONNECTION = 8;
 
@@ -291,6 +291,8 @@ interface PluginApi {
     opts?: { scope?: string },
   ) => void;
   runtime: {
+    tts?: { textToSpeechStream?: (params: Record<string, unknown>) => Promise<unknown> };
+    config: { current: () => Record<string, unknown> };
     requestRestart?: (reason: string) => void;
     llm?: { complete: (params: Record<string, unknown>) => Promise<{ text?: string; provider?: string; model?: string }> };
   };
@@ -636,18 +638,23 @@ async function runClawChats(ctx: PluginServiceContext, api: PluginApi): Promise<
     signaling?.reportConnectionCount(webrtcPeer?.activeCount ?? 0);
   });
 
-  // A Desktop view's tunnel to the gateway's desktop stream: only on an authenticated browser
+  // A Desktop view's tunnel to the gateway's desktop stream, or a speech stream: only on an authenticated browser
   // connection (webrtc-peer.ts already refuses gateway-sharing peers).
   // @ts-expect-error — server/ is plain JS with no .d.ts
   const { openDesktopTunnel } = await import('../server/desktop-tunnel.js');
+  // Read aloud's streamed speech uses the same kind of extra channel (server/speech-stream.js).
+  // @ts-expect-error — server/ is plain JS with no .d.ts
+  const { openSpeechStream, SPEECH_LABEL } = await import('../server/speech-stream.js');
   webrtcPeer.on('tunnel-channel', (channel: any, connectionId: string) => {
     const open = desktopTunnels.get(connectionId) ?? new Set();
     if (!connectedClients.has(connectionId) || open.size >= MAX_TUNNELS_PER_CONNECTION) {
-      ctx.logger.warn(`Desktop tunnel refused for ${connectionId} (${connectedClients.has(connectionId) ? 'too many tunnels' : 'not signed in'})`);
+      ctx.logger.warn(`Tunnel refused for ${connectionId} (${connectedClients.has(connectionId) ? 'too many tunnels' : 'not signed in'})`);
       try { channel.close(); } catch { /* gone */ }
       return;
     }
-    const tunnel = openDesktopTunnel(channel, { gatewayUrl: GATEWAY_WS_URL, log: ctx.logger });
+    const tunnel = channel.label === SPEECH_LABEL
+      ? openSpeechStream(channel, { tts: api.runtime?.tts, getConfig: () => api.runtime.config.current(), log: ctx.logger })
+      : openDesktopTunnel(channel, { gatewayUrl: GATEWAY_WS_URL, log: ctx.logger });
     if (!tunnel) return;
     open.add(tunnel);
     desktopTunnels.set(connectionId, open);

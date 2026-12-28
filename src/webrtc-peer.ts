@@ -22,7 +22,7 @@ import type { DtlsFingerprints } from './auth-handler.js';
 // ---------------------------------------------------------------------------
 
 const MAX_PENDING_ICE = 200;
-/** Label prefix of a Desktop tunnel channel (matches server/desktop-tunnel.js). */
+/** Label prefix of an extra channel: a Desktop tunnel (server/desktop-tunnel.js) or streamed speech (server/speech-stream.js). */
 const TUNNEL_LABEL_PREFIX = 'tunnel:';
 const MAX_PEER_CONNECTIONS_PER_SHARE = 3;
 const PEER_OPEN_TIMEOUT_MS = 30_000;
