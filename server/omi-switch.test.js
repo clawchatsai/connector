@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSwitchDesk, switchAgentTool, switchTargets } from './omi-switch.js';
+import { createSwitchDesk, findTarget, switchAgentTool, switchTargets } from './omi-switch.js';
 
 const HOME = 'agent:homia:dashboard:omi';
 const OPS = 'agent:homiaops:dashboard:omi';
@@ -28,7 +28,8 @@ test('the tool: offered only where a switch is possible; names and ids are in wh
   assert.equal(tool(HOME, undefined, null), null, 'app not running');
   assert.equal(switchAgentTool(() => CFG, createSwitchDesk()).create(undefined), null);
   const t = tool(OPS);
-  assert.deepEqual(t.parameters.properties.to.enum, ['homia', 'homiagsuite']);
+  assert.equal(t.parameters.properties.to.enum, undefined, 'the gateway would refuse a name before the tool sees it');
+  assert.match(t.parameters.properties.to.description, /: homia, homiagsuite$/);
   assert.match(tool(HOME).description, /homiaops = Homia Ops \(also devops\); homiagsuite = Homia G Suite\.$/);
 });
 
@@ -95,4 +96,18 @@ test('bad input: unknown agent, malformed reports', async () => {
   assert.match((await run(tool(HOME, desk), { to: 'home' })).error, /Unknown agent/);
   assert.match((await run(tool(HOME, desk), undefined)).error, /Unknown agent/);
   for (const bad of [null, {}, { sessionKey: HOME, to: 'x', status: 'ok' }, { sessionKey: 5, to: 'x', status: 'done' }]) assert.throws(() => desk.report(bad), /needs sessionKey/);
+});
+
+test('an agent may be given by name, however it is written: "HomiaDev" for main (Houman\'s call, 2026-12-28)', async () => {
+  const cfg = { homeChat: HOME, handoff: [...CFG.handoff, { agent: 'main', chat: 'agent:main:omi', names: ['homia dev'] }] };
+  const from = key => to => findTarget(switchTargets(cfg, key), to)?.id;
+  for (const to of ['main', 'HomiaDev', 'Homia Dev', 'homia-dev', 'MAIN']) assert.equal(from(HOME)(to), 'main', to);
+  assert.equal(from(HOME)('DevOps'), 'homiaops');
+  assert.equal(from(HOME)('HomiaGSuite'), 'homiagsuite');
+  for (const to of ['homia', 'Homia', 'home']) assert.equal(from(OPS)(to), 'homia', to);
+  for (const to of ['dev', 'bob', '', '  ', undefined, 5]) assert.equal(from(HOME)(to), undefined, String(to));
+  const desk = createSwitchDesk({ ackMs: 30, doneMs: 500 });
+  const p = run(tool(HOME, desk, cfg), { to: 'HomiaDev' });
+  desk.report({ sessionKey: HOME, to: 'HomiaDev', status: 'started' }); desk.report({ sessionKey: HOME, to: 'HomiaDev', status: 'done' });
+  assert.deepEqual([(await p).status, (await p).to], ['switched', 'main']);
 });
